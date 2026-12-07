@@ -41,7 +41,7 @@ WATCH_INTERVAL = int(os.getenv("WATCH_INTERVAL", "120"))
 TZ = pytz.timezone('Asia/Dhaka')
 # =============================================
 
-# ---------- Flask ডামি পোর্ট (Render এর জন্য) ----------
+# ---------- Flask ডামি পোর্ট ----------
 web_app = Flask(__name__)
 
 @web_app.route('/')
@@ -79,54 +79,70 @@ def get_state_sheet():
     try:
         return sh.worksheet(STATE_SHEET_NAME)
     except gspread.WorksheetNotFound:
-        return sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=30)
+        return sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=4)
 
-# ✅ সম্পূর্ণ A to Z ডেটা সিঙ্ক করার ফাংশন
+# ✅ সঠিকভাবে A, B, C, D কলামে সেভ এবং মেমোরি রাখা
 def save_state(state):
     try:
         gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON))
         sh = gc.open_by_key(SPREADSHEET_ID)
         
-        data_ws = sh.worksheet(DATA_SHEET_NAME)
-        state_ws = get_state_sheet()
+        try:
+            ws = sh.worksheet(STATE_SHEET_NAME)
+        except gspread.WorksheetNotFound:
+            ws = sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=4)
             
-        all_values = data_ws.get_all_values()
-        if not all_values:
-            return "No data in am internet"
+        ws.clear()
+        ws.append_row(["Type", "IP", "Name", "Password/Data"])
+        
+        rows_data = []
+        # ১. আইপি এবং নাম (L)
+        for k, v in state.get("lines", {}).items():
+            rows_data.append(["L", k, v.get('name', ''), ""])
+        # ২. পাসওয়ার্ড (S)
+        for k, v in state.get("mikrotik_secrets", {}).items():
+            rows_data.append(["S", k, "", v.get('password', '')])
+        # ৩. মেয়াদ শেষের ডেটা (E)
+        for k, v in state.get("expiry_warned", {}).items():
+            rows_data.append(["E", k, "", str(v)])
             
-        # ✅ old info ট্যাব ক্লিয়ার করে হুবহু am internet এর ডেটা (A to Z) পেস্ট করা
-        state_ws.clear()
-        state_ws.update(values=all_values, range_name="A1", value_input_option="USER_ENTERED")
+        if rows_data:
+            ws.update(values=rows_data, range_name="A2", value_input_option="USER_ENTERED")
             
         return None
     except Exception as e: 
         return str(e)
 
 def load_state():
-    # বট নিজের মেমোরি হিসেবে am internet ট্যাব ব্যবহার করবে
     try:
-        ws = get_data_sheet()
-        all_values = ws.get_all_values()
+        gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON))
+        sh = gc.open_by_key(SPREADSHEET_ID)
+        ws = sh.worksheet(STATE_SHEET_NAME)
+        
+        all_rows = ws.get_all_values()
+        if len(all_rows) <= 1: 
+            return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
         
         state = {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
-        if len(all_values) < 5: return state
         
-        headers = [str(h).strip().lower() for h in all_values[2]]
-        if 'ip' not in headers: return state
-        
-        ip_idx = headers.index('ip')
-        name_idx = headers.index('name') if 'name' in headers else 1
-        
-        for row in all_values[4:]:
-            if len(row) > ip_idx and row[ip_idx].strip():
-                ip_val = row[ip_idx].strip()
-                name_val = row[name_idx].strip() if len(row) > name_idx else ""
-                state["lines"][ip_val] = {"name": name_val}
+        for row in all_rows[1:]:
+            if len(row) >= 3:
+                row_type = row[0]
+                ip_val = row[1]
+                name = row[2]
+                extra_data = row[3] if len(row) > 3 else ""
                 
+                if row_type == "L":
+                    state["lines"][ip_val] = {"name": name}
+                elif row_type == "S":
+                    state["mikrotik_secrets"][ip_val] = {"password": extra_data}
+                elif row_type == "E":
+                    state["expiry_warned"][ip_val] = (extra_data == "True")
+                    
         return state
     except Exception as e: 
         print("State read error:", e)
-        return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
+    return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
 
 def load_excel():
     try:
@@ -183,11 +199,16 @@ def parse_date_from_string(text):
     m = re.search(r'(\d{1,2})[.\-=/ ](\d{1,2})[.\-=/ ](\d{2,4})', s)
     if m:
         d, mo, y = m.groups()
-        if len(y) == 2: y = "20" + y
-        try: return datetime(int(y), int(mo), int(d))
-        except ValueError: return None
-    try: return date_parser.parse(s)
-    except: return None
+        if len(y) == 2: 
+            y = "20" + y
+        try: 
+            return datetime(int(y), int(mo), int(d))
+        except ValueError: 
+            return None
+    try: 
+        return date_parser.parse(s)
+    except: 
+        return None
 
 def is_free_line(row):
     cols = ['jan','feb','mar','app','may','jun','jul','aug','sap','oct','nov','dec']
@@ -226,16 +247,17 @@ def check_and_disable():
         if ed is None: continue
 
         expiry_date = ed + relativedelta(months=1)
-        if today > expiry_date:
+        
+        if today >= expiry_date:
             secrets = [s for s in all_secrets if normalize(s.get('name', '')) == normalize(ip_val)]
             if not secrets:
-                not_matched.append({'ip': ip_val, 'name': name, 'mob': mob, 'date': expiry_date.strftime('%Y-%m-%d')})
+                not_matched.append({'ip': ip_val, 'name': name, 'mob': mob, 'date': expiry_date.strftime('%d-%m-%Y')})
                 continue
             for s in secrets:
                 ppp_secret.set(id=s['id'], disabled='yes')
                 for act in ppp_active.get(name=s['name']):
                     ppp_active.remove(id=act['id'])
-                disabled.append({'ip': ip_val, 'name': name, 'mob': mob, 'date': expiry_date.strftime('%Y-%m-%d')})
+                disabled.append({'ip': ip_val, 'name': name, 'mob': mob, 'date': expiry_date.strftime('%d-%m-%Y')})
 
     pool.disconnect()
     return disabled, total_ips, free_skip, not_matched, None
@@ -356,6 +378,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             await query.message.reply_text(f"❌ **সিঙ্ক এরর:**\n{e}", parse_mode="Markdown")
 
+    elif data == "menu_expiry":
+        await query.message.reply_text("📅 **অনুগ্রহ করে দিন এবং মাস দিন (DD-MM ফরম্যাটে)**\n\nযেমন: `31-12` লিখে পাঠান।")
+        context.user_data['waiting_for_expiry_date'] = True
+
     elif data == "menu_today_expiry":
         df, _, _, err = await asyncio.to_thread(load_excel)
         if err:
@@ -415,41 +441,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 chunk = line
             else: chunk += line
         if chunk.strip(): await query.message.reply_text(chunk, parse_mode="Markdown")
-
-    elif data == "menu_expiry":
-        df, _, _, err = await asyncio.to_thread(load_excel)
-        if err:
-            await query.message.reply_text(f"❌ **শিট এরর:**\n{err}", parse_mode="Markdown")
-            return
-        if df is None: return
-        
-        today = datetime.now(TZ).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
-        expiring = []
-        for _, row in df.iterrows():
-            ip_val = str(row.get('ip', '')).strip()
-            name = str(row.get('name', '')).strip()
-            date_str = str(row.get('date', '')).strip()
-            if not ip_val: continue
-            
-            ed = parse_date_from_string(date_str)
-            if not ed: continue
-                
-            expiry_date = ed + relativedelta(months=1)
-            days_left = (expiry_date - today).days
-            
-            if 0 <= days_left <= 7: 
-                expiring.append(f"• `{ip_val}` | {name} | মেয়াদ: {expiry_date.strftime('%d-%m-%Y')} (আর {days_left} দিন)")
-        
-        if expiring:
-            chunk = "⚠️ **আগামী ৭ দিনের মধ্যে মেয়াদ শেষ হবে:**\n\n"
-            for line in expiring:
-                if len(chunk) + len(line) > 3800:
-                    await query.message.reply_text(chunk, parse_mode="Markdown")
-                    chunk = line + "\n"
-                else: chunk += line + "\n"
-            if chunk.strip(): await query.message.reply_text(chunk, parse_mode="Markdown")
-        else:
-            await query.message.reply_text("✅ আগামী ৭ দিনের মধ্যে কোনো আইপির মেয়াদ শেষ হচ্ছে না।")
 
     elif data == "menu_offline":
         try:
@@ -545,6 +536,44 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("👋 স্বাগতম! নিচের বাটনগুলো ব্যবহার করুন:", reply_markup=get_main_menu())
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    if context.user_data.get('waiting_for_expiry_date'):
+        context.user_data['waiting_for_expiry_date'] = False
+        text = update.message.text.strip()
+        
+        try:
+            target_date_obj = datetime.strptime(text, "%d-%m")
+            
+            df, _, _, err = await asyncio.to_thread(load_excel)
+            if err or df is None:
+                await update.message.reply_text("❌ ডেটা রিড করা সম্ভব হয়নি।")
+                return
+                
+            expiring = []
+            for _, row in df.iterrows():
+                ip_val = str(row.get('ip', '')).strip()
+                name = str(row.get('name', '')).strip()
+                date_str = str(row.get('date', '')).strip()
+                if not ip_val: continue
+                
+                ed = parse_date_from_string(date_str)
+                if not ed: continue
+                    
+                expiry_date = ed + relativedelta(months=1)
+                
+                # শুধু দিন এবং মাস মিলিয়ে দেখা (বছর উপেক্ষা করে)
+                if expiry_date.day == target_date_obj.day and expiry_date.month == target_date_obj.month:
+                    expiring.append(f"• `{ip_val}` | {name} | মূল তারিখ: {ed.strftime('%d-%m-%Y')}")
+            
+            if expiring:
+                msg = f"📅 **{target_date_obj.strftime('%d-%m')} তারিখে (যেকোনো বছর) মেয়াদ শেষ হবে:**\n\n" + "\n".join(expiring)
+            else:
+                msg = f"✅ {target_date_obj.strftime('%d-%m')} তারিখে কোনো আইপির মেয়াদ শেষ হবে না।"
+            await update.message.reply_text(msg, parse_mode="Markdown")
+            
+        except ValueError:
+            await update.message.reply_text("❌ **ভুল ফরম্যাট!** অনুগ্রহ করে দিন এবং মাস DD-MM ফরম্যাটে দিন (যেমন: `31-12`)।")
+        return
+
     await update.message.reply_text("🤖 অনুগ্রহ করে মেইন মেনু ব্যবহার করুন:", reply_markup=get_main_menu())
 
 # ---------- জবস ----------
@@ -573,6 +602,7 @@ async def daily_job(context: ContextTypes.DEFAULT_TYPE):
 
 async def watch_job(context: ContextTypes.DEFAULT_TYPE):
     print("⏳ [Watch Job] Checking for updates...", flush=True)
+    # ✅ এখানে old info থেকে state লোড হবে
     state = load_state()
     
     df, _, _, err = await asyncio.to_thread(load_excel)
@@ -592,14 +622,25 @@ async def watch_job(context: ContextTypes.DEFAULT_TYPE):
         new_secrets = state.get("mikrotik_secrets", {})
 
     old_lines = state.get("lines", {})
+    
+    # ✅ নতুন এন্ট্রি ডিটেকশন
     added = [{"ip": k, **v} for k, v in new_lines.items() if k not in old_lines]
     
+    # ✅ ডিলিট হওয়া এন্ট্রি ডিটেকশন
+    deleted = [{"ip": k, **v} for k, v in old_lines.items() if k not in new_lines]
+
     if not old_lines:
         print("🔄 First time sync. Saving all entries to 'old info'...", flush=True)
     elif added:
         print(f"✅ Found {len(added)} new entries!", flush=True)
         bot = Bot(token=TELEGRAM_TOKEN)
         t = "🆕 **নতুন এন্ট্রি (এক্সেল)**\n\n" + "\n".join(f"• আইপি: `{a['ip']}` | নাম: {a['name']}" for a in added[:20]) 
+        await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=t, parse_mode="Markdown")
+
+    if deleted:
+        print(f"🗑️ Found {len(deleted)} deleted entries!", flush=True)
+        bot = Bot(token=TELEGRAM_TOKEN)
+        t = "🗑️ **ডিলিট হওয়া এন্ট্রি (এক্সেল)**\n\n" + "\n".join(f"• আইপি: `{d['ip']}` | নাম: {d['name']}" for d in deleted[:20]) 
         await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=t, parse_mode="Markdown")
 
     old_secrets = state.get("mikrotik_secrets", {})
