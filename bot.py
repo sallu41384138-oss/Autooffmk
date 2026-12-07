@@ -6,6 +6,8 @@ import gspread
 import pandas as pd
 from datetime import datetime, timedelta
 from dateutil.relativedelta import relativedelta
+from dateutil import parser as date_parser
+import pytz
 from dotenv import load_dotenv
 import routeros_api
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
@@ -35,6 +37,9 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 
 OFF_TIME = os.getenv("OFF_TIME", "00:00")
 WATCH_INTERVAL = int(os.getenv("WATCH_INTERVAL", "120"))
+
+# ✅ বাংলাদেশের টাইমজোন সেট করা হলো
+TZ = pytz.timezone('Asia/Dhaka')
 # =============================================
 
 # ---------- Flask ডামি পোর্ট (Render এর জন্য) ----------
@@ -79,14 +84,16 @@ def load_state():
     try:
         ws = get_state_sheet()
         val = ws.cell(1, 1).value
-        if val: return json.loads(val)
+        if val: 
+            parsed = json.loads(val)
+            if isinstance(parsed, dict): return parsed
     except: pass
     return {"lines": {}, "mikrotik_secrets": {}, "warned_dates": {}, "expiry_warned": {}}
 
 def save_state(state):
     try:
         ws = get_state_sheet()
-        ws.update('A1', json.dumps(state, ensure_ascii=False))
+        ws.update('A1', json.dumps(state, ensure_ascii=False, default=str))
     except Exception as e: print("State save failed:", e)
 
 def load_excel():
@@ -134,16 +141,24 @@ def enable_line(ip_val):
     except Exception as e:
         return False, f"❌ সংযোগে সমস্যা: {e}"
 
-# ---------- ডেট লজিক ----------
+# ---------- ✅ নতুন শক্তিশালী ডেট পার্সার ----------
 def parse_date_from_string(text):
     if pd.isna(text) or str(text).strip() == "": return None
-    m = re.search(r'(\d{1,2})[.\-=/ ](\d{1,2})[.\-=/ ](\d{2,4})', str(text))
+    s = str(text).strip()
+    
+    # ১. শিটের সাধারণ ফরম্যাট (dd.mm.yy বা dd.mm.yyyy)
+    m = re.search(r'(\d{1,2})[.\-=/ ](\d{1,2})[.\-=/ ](\d{2,4})', s)
     if m:
         d, mo, y = m.groups()
         if len(y) == 2: y = "20" + y
         try: return datetime(int(y), int(mo), int(d))
         except ValueError: return None
-    return None
+
+    # ২. Google Sheets এর ডিফল্ট ডেট ফরম্যাট (yyyy-mm-dd বা mm/dd/yyyy)
+    try:
+        return date_parser.parse(s)
+    except:
+        return None
 
 def is_free_line(row):
     cols = ['jan','feb','mar','app','may','jun','jul','aug','sap','oct','nov','dec']
@@ -163,7 +178,8 @@ def check_and_disable():
     except Exception as e:
         return [], total_ips, 0, []
 
-    today = datetime.now()
+    # ✅ এশিয়া/ঢাকা টাইমজোন থেকে আজকের তারিখ নেওয়া হচ্ছে
+    today = datetime.now(TZ).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
     disabled, not_matched, free_skip = [], [], 0
 
     for _, row in df.iterrows():
@@ -180,6 +196,7 @@ def check_and_disable():
         ed = parse_date_from_string(date_str)
         if ed is None: continue
 
+        # ১ মাস পূর্ণ হওয়ার লজিক
         expiry_date = ed + relativedelta(months=1)
 
         if today > expiry_date:
@@ -266,9 +283,27 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "menu_sync":
         await query.message.reply_text("⏳ ডেটা সিঙ্ক করা হচ্ছে, অপেক্ষা করুন...")
-        # watch_job ম্যানুয়ালি কল করা
-        await watch_job(context)
-        await query.message.reply_text("✅ সফলভাবে ডেটা সিঙ্ক সম্পন্ন হয়েছে! 'old info' আপডেট করা হয়েছে।")
+        try:
+            state = load_state()
+            df, _, _ = await asyncio.to_thread(load_excel)
+            if df is not None:
+                new_lines = {str(row.get('ip', '')).strip(): {"name": str(row.get('name', '')).strip()} for _, row in df.iterrows() if str(row.get('ip', '')).strip()}
+                try:
+                    pool, api = get_mikrotik()
+                    ppp = api.get_resource('/ppp/secret')
+                    new_secrets = {str(s.get('name', '')).strip(): {"password": str(s.get('password', '')).strip()} for s in ppp.get()}
+                    pool.disconnect()
+                except:
+                    new_secrets = state.get("mikrotik_secrets", {})
+                
+                state["lines"] = new_lines
+                state["mikrotik_secrets"] = new_secrets
+                save_state(state)
+                await query.message.reply_text("✅ সফলভাবে ডেটা সিঙ্ক সম্পন্ন হয়েছে! 'old info' আপডেট করা হয়েছে।")
+            else:
+                await query.message.reply_text("❌ শিট থেকে ডেটা রিড করা যায়নি। হেডার চেক করুন।")
+        except Exception as e:
+            await query.message.reply_text(f"❌ সিঙ্ক ব্যর্থ: {e}")
 
     elif data == "show_all_pass":
         try:
@@ -291,7 +326,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     elif data == "menu_expiry":
         df, _, _ = await asyncio.to_thread(load_excel)
         if df is None: return
-        today = datetime.now()
+        today = datetime.now(TZ).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
         expiring = []
         for _, row in df.iterrows():
             ip_val = str(row.get('ip', '')).strip()
@@ -305,14 +340,19 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             expiry_date = ed + relativedelta(months=1)
             days_left = (expiry_date - today).days
             
-            if 0 <= days_left <= 7:  # ৭ দিনের ভেতর মেয়াদ শেষ হবে
+            if 0 <= days_left <= 7: 
                 expiring.append(f"• `{ip_val}` | {name} | মেয়াদ: {expiry_date.strftime('%d-%m-%Y')} (আর {days_left} দিন)")
         
         if expiring:
-            msg = "⚠️ **আগামী ৭ দিনের মধ্যে মেয়াদ শেষ হবে:**\n\n" + "\n".join(expiring)
+            chunk = "⚠️ **আগামী ৭ দিনের মধ্যে মেয়াদ শেষ হবে:**\n\n"
+            for line in expiring:
+                if len(chunk) + len(line) > 3800:
+                    await query.message.reply_text(chunk, parse_mode="Markdown")
+                    chunk = line + "\n"
+                else: chunk += line + "\n"
+            if chunk.strip(): await query.message.reply_text(chunk, parse_mode="Markdown")
         else:
-            msg = "✅ আগামী ৭ দিনের মধ্যে কোনো আইপির মেয়াদ শেষ হচ্ছে না।"
-        await query.message.reply_text(msg, parse_mode="Markdown")
+            await query.message.reply_text("✅ আগামী ৭ দিনের মধ্যে কোনো আইপির মেয়াদ শেষ হচ্ছে না।")
 
     elif data == "menu_offline":
         try:
@@ -321,11 +361,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             pool.disconnect()
             offline = [s.get('name') for s in secrets if str(s.get('disabled', 'false')).lower() in ('true', 'yes')]
             if offline:
-                msg = f"🔴 **বর্তমানে বন্ধ থাকা আইপি** (মোট: {len(offline)} টি):\n\n" + "\n".join(f"• `{ip}`" for ip in offline[:30])
-                if len(offline) > 30: msg += f"\n...আরও {len(offline)-30} টি"
+                chunk = f"🔴 **বর্তমানে বন্ধ থাকা আইপি** (মোট: {len(offline)} টি):\n\n"
+                for ip in offline:
+                    line = f"• `{ip}`\n"
+                    if len(chunk) + len(line) > 3800:
+                        await query.message.reply_text(chunk, parse_mode="Markdown")
+                        chunk = line
+                    else: chunk += line
+                if chunk.strip(): await query.message.reply_text(chunk, parse_mode="Markdown")
             else:
-                msg = "✅ বর্তমানে সব আইপি চালু আছে।"
-            await query.message.reply_text(msg, parse_mode="Markdown")
+                await query.message.reply_text("✅ বর্তমানে সব আইপি চালু আছে।")
         except Exception as e:
             await query.message.reply_text(f"❌ মাইক্রোটিক সংযোগ ব্যর্থ: {e}")
 
@@ -339,31 +384,35 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         if cnt > 0:
             msg += f"✅ **সংশোধিত ({cnt}):**\n"
-            for r in fixed[:5]: msg += f"• `{r['ip']}`: {r['old']} ➡️ {r['new']}\n"
-            if cnt > 5: msg += f"...আরও {cnt-5} টি\n"
+            for r in fixed:
+                msg += f"• `{r['ip']}`: {r['old']} ➡️ {r['new']}\n"
             msg += "\n"
 
         if missing:
             msg += f"⚠️ **তারিখ নেই ({len(missing)}):**\n"
-            for r in missing[:10]: msg += f"• `{r['ip']}` (সারি {r['row']})\n"
-            if len(missing) > 10: msg += f"...আরও {len(missing)-10} টি\n"
+            for r in missing:
+                msg += f"• `{r['ip']}` (সারি {r['row']})\n"
             msg += "\n"
 
         if warn:
             msg += f"❌ **ভুল তারিখ ({len(warn)}):**\n"
-            for r in warn[:10]: msg += f"• `{r['ip']}`: {r['old']}\n"
-            if len(warn) > 10: msg += f"...আরও {len(warn)-10} টি\n"
+            for r in warn:
+                msg += f"• `{r['ip']}`: {r['old']}\n"
 
         if cnt == 0 and not missing and not warn:
             msg += "✅ সব তারিখ সঠিক আছে!"
-        await query.message.reply_text(msg, parse_mode="Markdown")
+            
+        for i in range(0, len(msg), 4000):
+            await query.message.reply_text(msg[i:i+4000], parse_mode="Markdown")
 
     elif data == "menu_status":
         _, _, total_ips = await asyncio.to_thread(load_excel)
-        await query.message.reply_text(f"🤖 **বটের অবস্থা**\n🟢 চলমান\n📊 শিটে মোট আইপি: `{total_ips}` টি\n⏰ বন্ধ হওয়ার সময়: `{OFF_TIME}`", parse_mode="Markdown")
+        now_tz = datetime.now(TZ)
+        await query.message.reply_text(f"🤖 **বটের অবস্থা**\n🟢 চলমান\n📊 শিটে মোট আইপি: `{total_ips}` টি\n⏰ বর্তমান সময় (ঢাকা): `{now_tz.strftime('%I:%M %p, %d-%m-%Y')}`\n⏰ বন্ধ হওয়ার সময়: `{OFF_TIME}`", parse_mode="Markdown")
 
 async def send_report(msg_obj, disabled_list, total_checked, free_skipped, not_matched):
-    text = f"🌙 **দৈনিক রিপোর্ট** | 📅 {datetime.now().strftime('%d-%m-%Y')}\n\n"
+    now_tz = datetime.now(TZ)
+    text = f"🌙 **দৈনিক রিপোর্ট** | 📅 {now_tz.strftime('%d-%m-%Y')}\n\n"
     text += f"🔍 **শিটে মোট আইপি:** {total_checked} টি\n"
     text += f"🆓 ফ্রি লাইন: {free_skipped} | 🔴 বন্ধ করা হয়েছে: {len(disabled_list)}\n\n"
     
@@ -447,7 +496,7 @@ async def watch_job(context: ContextTypes.DEFAULT_TYPE):
         await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=t, parse_mode="Markdown")
 
     expiry_warned = state.get("expiry_warned", {})
-    today = datetime.now()
+    today = datetime.now(TZ).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
     
     for _, row in df.iterrows():
         ip_val = str(row.get('ip', '')).strip()
@@ -482,6 +531,7 @@ def main():
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
+    # ✅ বাংলাদেশ সময় রাত ১২টায় অফ হবে
     app.job_queue.run_daily(daily_job, time=datetime.strptime(OFF_TIME, "%H:%M").time())
     app.job_queue.run_repeating(watch_job, interval=WATCH_INTERVAL, first=10)
 
