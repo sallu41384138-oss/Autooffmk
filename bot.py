@@ -93,26 +93,25 @@ def load_excel():
         sheet = get_data_sheet()
         all_values = sheet.get_all_values()
         
-        print(f"✅ Google Sheet Connected! Total rows found: {len(all_values)}", flush=True)
-        
         if len(all_values) < 4:
-            print("❌ Error: Sheet has less than 4 rows.", flush=True)
-            return None, None
+            return None, None, 0
             
-        # হেডার ৩ নাম্বার রো-তে (index 2)
         headers = [str(h).strip().lower() for h in all_values[2]]
         data_rows = all_values[3:]
         
+        # মোট আইপি কাউন্ট করা (যেখানে ip কলামে কিছু লেখা আছে)
+        ip_idx = headers.index('ip') if 'ip' in headers else 0
+        total_ips = sum(1 for row in data_rows if len(row) > ip_idx and str(row[ip_idx]).strip() != "")
+        
         df = pd.DataFrame(data_rows, columns=headers)
-        return df, sheet
+        return df, sheet, total_ips
     except Exception as e:
         print(f"❌ Google Sheet Connection Failed: {e}", flush=True)
-        return None, None
+        return None, None, 0
 
 # ---------- মাইক্রোটিক হেল্পার ----------
 def get_mikrotik():
     try:
-        print(f"⏳ Trying to connect to MikroTik {MIKROTIK_HOST}:{MIKROTIK_PORT}...", flush=True)
         pool = routeros_api.RouterOsApiPool(
             MIKROTIK_HOST, 
             username=MIKROTIK_USER,
@@ -121,10 +120,8 @@ def get_mikrotik():
             plaintext_login=True
         )
         api = pool.get_api()
-        print("✅ MikroTik Connected Successfully!", flush=True)
         return pool, api
     except Exception as e:
-        print(f"❌ MikroTik Connection Failed: {e}", flush=True)
         raise e
 
 def normalize(s):
@@ -172,8 +169,8 @@ def is_free_line(row):
     return False
 
 def check_and_disable():
-    df, _ = load_excel()
-    if df is None: return [], 0, 0, []
+    df, _, total_ips = load_excel()
+    if df is None: return [], total_ips, 0, []
 
     try:
         pool, api = get_mikrotik()
@@ -182,10 +179,10 @@ def check_and_disable():
         all_secrets = ppp_secret.get()
     except Exception as e:
         print("MikroTik connect failed:", e, flush=True)
-        return [], 0, 0, []
+        return [], total_ips, 0, []
 
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
-    disabled, not_matched, total, free_skip = [], [], 0, 0
+    disabled, not_matched, free_skip = [], [], 0
 
     for _, row in df.iterrows():
         ip_val = str(row.get('ip', '')).strip()
@@ -200,8 +197,6 @@ def check_and_disable():
             
         ed = parse_date_from_string(date_str)
         if ed is None: continue
-
-        total += 1
 
         if today > ed:
             secrets = find_secret(all_secrets, ip_val)
@@ -219,74 +214,39 @@ def check_and_disable():
                 })
 
     pool.disconnect()
-    return disabled, total, free_skip, not_matched
-
-# ---------- পরিবর্তন ডিটেকশন (Notification) ----------
-def read_excel_lines():
-    df, _ = load_excel()
-    if df is None: return None
-    return {str(row.get('ip', '')).strip(): {"name": str(row.get('name', '')).strip()} for _, row in df.iterrows() if str(row.get('ip', '')).strip()}
-
-def read_mikrotik_secrets():
-    try:
-        pool, api = get_mikrotik()
-        ppp = api.get_resource('/ppp/secret')
-        result = {str(s.get('name', '')).strip(): {"password": str(s.get('password', '')).strip()} for s in ppp.get()}
-        pool.disconnect()
-        return result
-    except: return None
-
-def detect_changes(old_state, new_lines, new_secrets):
-    old_lines, old_secrets = old_state.get("lines", {}), old_state.get("mikrotik_secrets", {})
-    return {
-        "added": [{"ip": k, **v} for k, v in new_lines.items() if k not in old_lines],
-        "deleted": [{"ip": k, **v} for k, v in old_lines.items() if k not in new_lines],
-        "mt_pass_changed": [
-            {"name": n, "old": old_secrets[n]["password"], "new": s["password"]}
-            for n, s in new_secrets.items()
-            if n in old_secrets and old_secrets[n]["password"] != s["password"]
-        ],
-        "mt_added_detail": {n: new_secrets[n] for n in new_secrets if n not in old_secrets},
-        "mt_deleted": [n for n in old_secrets if n not in new_secrets]
-    }
-
-async def send_change_notifications(changes):
-    bot = Bot(token=TELEGRAM_TOKEN)
-    if changes["added"]:
-        t = "🆕 **Notun Entry (Excel)**\n" + "\n".join(f"• `{a['ip']}` | {a['name']}" for a in changes["added"])
-        await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=t, parse_mode="Markdown")
-    if changes["mt_pass_changed"]:
-        t = "🔑 **Password Change (MikroTik)**\n" + "\n".join(f"• `{p['name']}`: `{p['old']}` ➡️ `{p['new']}`" for p in changes["mt_pass_changed"])
-        await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=t, parse_mode="Markdown")
-    if changes["mt_added_detail"]:
-        t = "➕ **Notun PPP Secret**\n" + "\n".join(f"• `{n}` ➡️ Pass: `{d['password']}`" for n, d in changes["mt_added_detail"].items())
-        await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=t, parse_mode="Markdown")
-    if changes["mt_deleted"]:
-        t = "➖ **Secret Delete**\n" + "\n".join(f"• `{n}`" for n in changes["mt_deleted"])
-        await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=t, parse_mode="Markdown")
+    return disabled, total_ips, free_skip, not_matched
 
 # ---------- ডেট ফিক্সিং ----------
 def fix_all_dates_in_sheet(state):
-    df, sheet = load_excel()
-    if df is None or 'date' not in df.columns: return 0, [], []
+    df, sheet, total_ips = load_excel()
+    if df is None or 'date' not in df.columns: return 0, [], [], total_ips
 
     all_values = sheet.get_all_values()
-    if len(all_values) < 4: return 0, [], []
+    if len(all_values) < 4: return 0, [], [], total_ips
     
     headers = [str(h).strip().lower() for h in all_values[2]]
     try:
         addr_col_idx = headers.index('date') + 1
+        ip_col_idx = headers.index('ip') + 1
     except ValueError:
-        return 0, [], []
+        return 0, [], [], total_ips
 
-    fixed_records, warn_records = [], []
+    fixed_records, missing_date_records, warn_records = [], [], []
     old_warned = state.get("warned_dates", {})
     new_warned = {}
 
     for i, row in enumerate(all_values[3:], start=4):
-        if len(row) < addr_col_idx: continue
+        if len(row) < addr_col_idx or len(row) < ip_col_idx: continue
+        
+        ip_val = row[ip_col_idx - 1]
         old_date = row[addr_col_idx - 1]
-        if not old_date or str(old_date).strip() == "": continue
+
+        if not ip_val: continue # আইপি না থাকলে স্কিপ
+
+        # যদি তারিখ ঘর ফাঁকা থাকে
+        if not old_date or str(old_date).strip() == "":
+            missing_date_records.append({"row": i, "ip": ip_val, "reason": "তারিখ নেই (Empty)"})
+            continue
 
         parsed = parse_date_from_string(old_date)
         if parsed:
@@ -294,17 +254,17 @@ def fix_all_dates_in_sheet(state):
             if new_date != old_date:
                 try:
                     sheet.update_cell(i, addr_col_idx, new_date)
-                    fixed_records.append({"row": i, "old": old_date, "new": new_date})
+                    fixed_records.append({"row": i, "ip": ip_val, "old": old_date, "new": new_date})
                 except: pass
         else:
             if str(old_date).lower() != 'free':
                 row_key = str(i)
                 if old_warned.get(row_key) != str(old_date):
-                    warn_records.append({"row": i, "old": old_date})
+                    warn_records.append({"row": i, "ip": ip_val, "old": old_date})
                 new_warned[row_key] = str(old_date)
 
     state["warned_dates"] = new_warned
-    return len(fixed_records), fixed_records, warn_records
+    return len(fixed_records), fixed_records, missing_date_records, warn_records
 
 # ---------- বাটন ও রিপোর্ট হ্যান্ডলার ----------
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -341,16 +301,46 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
 
     elif data == "menu_fixdates":
         state = load_state()
-        cnt, fixed, warn = await asyncio.to_thread(fix_all_dates_in_sheet, state)
+        cnt, fixed, missing, warn = await asyncio.to_thread(fix_all_dates_in_sheet, state)
         save_state(state)
-        await query.message.reply_text(f"🔧 **Fix Dates Complete**\n✅ Fixed: {cnt}\n⚠️ Warning: {len(warn)}", parse_mode="Markdown")
+        
+        # রিপোর্ট তৈরি
+        msg = f"🔧 **Fix Dates Report**\n"
+        msg += f"📊 **Sheet e mot IP ache:** {cnt + len(missing) + len(warn)} টি\n\n" # আনুমানিক হিসাব
+        
+        if cnt > 0:
+            msg += f"✅ **Fixed ({cnt}):**\n"
+            for r in fixed[:5]:
+                msg += f"• `{r['ip']}`: {r['old']} ➡️ {r['new']}\n"
+            if cnt > 5: msg += f"...aro {cnt-5} ti\n"
+            msg += "\n"
+
+        if missing:
+            msg += f"⚠️ **Date nei ({len(missing)}):**\n"
+            for r in missing[:10]:
+                msg += f"• `{r['ip']}` (Row {r['row']})\n"
+            if len(missing) > 10: msg += f"...aro {len(missing)-10} ti\n"
+            msg += "\n"
+
+        if warn:
+            msg += f"❌ **Invalid Date ({len(warn)}):**\n"
+            for r in warn[:10]:
+                msg += f"• `{r['ip']}`: {r['old']}\n"
+            if len(warn) > 10: msg += f"...aro {len(warn)-10} ti\n"
+
+        if cnt == 0 and not missing and not warn:
+            msg += "✅ Sob date thik ache!"
+
+        await query.message.reply_text(msg, parse_mode="Markdown")
 
     elif data == "menu_status":
-        await query.message.reply_text(f"🤖 **Bot Status**\n🟢 Running\n⏰ Off Time: `{OFF_TIME}`\n🔄 Interval: `{WATCH_INTERVAL}s`\n🖥️ MikroTik Port: `{MIKROTIK_PORT}`", parse_mode="Markdown")
+        _, _, total_ips = await asyncio.to_thread(load_excel)
+        await query.message.reply_text(f"🤖 **Bot Status**\n🟢 Running\n📊 Total IPs in Sheet: `{total_ips}`\n⏰ Off Time: `{OFF_TIME}`", parse_mode="Markdown")
 
 async def send_report(msg_obj, disabled_list, total_checked, free_skipped, not_matched):
     text = f"🌙 **Report** | 📅 {datetime.now().strftime('%d-%m-%Y')}\n\n"
-    text += f"🔍 Check: {total_checked} | 🆓 Free: {free_skipped} | 🔴 Off: {len(disabled_list)}\n\n"
+    text += f"🔍 **Sheet e mot IP:** {total_checked} টি\n"
+    text += f"🆓 Free: {free_skipped} | 🔴 Off: {len(disabled_list)}\n\n"
     if disabled_list:
         text += "**🔴 Bondho Kora Hoyeche:**\n"
         for item in disabled_list:
@@ -368,22 +358,13 @@ async def send_report(msg_obj, disabled_list, total_checked, free_skipped, not_m
     await msg_obj.reply_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    print(f"Received /start from {update.effective_chat.id}", flush=True)
-    await update.message.reply_text(
-        "👋 স্বাগতম! নিচের বাটনগুলো ব্যবহার করুন:",
-        reply_markup=get_main_menu()
-    )
+    await update.message.reply_text("👋 স্বাগতম! নিচের বাটনগুলো ব্যবহার করুন:", reply_markup=get_main_menu())
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    print(f"Received message: {update.message.text} from {update.effective_chat.id}", flush=True)
-    await update.message.reply_text(
-        "🤖 আপনি লিখেছেন: " + update.message.text + "\nমেইন মেনু ব্যবহার করুন:",
-        reply_markup=get_main_menu()
-    )
+    await update.message.reply_text("🤖 মেইন মেনু ব্যবহার করুন:", reply_markup=get_main_menu())
 
 # ---------- জবস (Scheduled Tasks) ----------
 async def daily_job(context: ContextTypes.DEFAULT_TYPE):
-    print(f"⏰ {datetime.now()} — Auto Check Start", flush=True)
     state = load_state()
     await asyncio.to_thread(fix_all_dates_in_sheet, state)
     disabled, total, free_skip, not_matched = await asyncio.to_thread(check_and_disable)
@@ -397,10 +378,12 @@ async def daily_job(context: ContextTypes.DEFAULT_TYPE):
 
 async def watch_job(context: ContextTypes.DEFAULT_TYPE):
     state = load_state()
-    new_lines = read_excel_lines()
-    new_secrets = read_mikrotik_secrets()
+    df, _, _ = await asyncio.to_thread(load_excel)
+    if df is None: return
+    new_lines = {str(row.get('ip', '')).strip(): {"name": str(row.get('name', '')).strip()} for _, row in df.iterrows() if str(row.get('ip', '')).strip()}
+    new_secrets = await asyncio.to_thread(read_mikrotik_secrets)
     
-    if new_lines is not None and new_secrets is not None:
+    if new_secrets is not None:
         changes = detect_changes(state, new_lines, new_secrets)
         if any(len(changes[k]) > 0 for k in changes): 
             await send_change_notifications(changes)
