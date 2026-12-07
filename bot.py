@@ -61,7 +61,8 @@ def get_main_menu():
          InlineKeyboardButton("⚠️ মেয়াদ শেষের তালিকা", callback_data="menu_expiry")],
         [InlineKeyboardButton("🔴 বন্ধ থাকা আইপি", callback_data="menu_offline"),
          InlineKeyboardButton("🔧 তারিখ ঠিক করুন", callback_data="menu_fixdates")],
-        [InlineKeyboardButton("🧪 পারমিশন টেস্ট করুন", callback_data="menu_test_write")],
+        [InlineKeyboardButton("📅 আজকের মেয়াদ শেষ", callback_data="menu_today_expiry"),
+         InlineKeyboardButton("🧪 পারমিশন টেস্ট করুন", callback_data="menu_test_write")],
         [InlineKeyboardButton("📊 বটের অবস্থা", callback_data="menu_status")]
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -78,77 +79,54 @@ def get_state_sheet():
     try:
         return sh.worksheet(STATE_SHEET_NAME)
     except gspread.WorksheetNotFound:
-        return sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=4)
+        return sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=30)
 
-# ✅ A, B, C, D কলামে পাশাপাশি সেভ করার ফাংশন
+# ✅ সম্পূর্ণ A to Z ডেটা সিঙ্ক করার ফাংশন
 def save_state(state):
     try:
         gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON))
         sh = gc.open_by_key(SPREADSHEET_ID)
         
-        try:
-            ws = sh.worksheet(STATE_SHEET_NAME)
-        except gspread.WorksheetNotFound:
-            ws = sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=4)
+        data_ws = sh.worksheet(DATA_SHEET_NAME)
+        state_ws = get_state_sheet()
             
-        # আগের ডেটা মুছে ফেলা
-        ws.clear()
-        
-        # হেডার তৈরি করা
-        ws.append_row(["Type", "IP", "Name", "Password/Data"])
-        
-        rows_data = []
-        # ১. আইপি এবং নাম (L)
-        for k, v in state.get("lines", {}).items():
-            rows_data.append(["L", k, v.get('name', ''), ""])
+        all_values = data_ws.get_all_values()
+        if not all_values:
+            return "No data in am internet"
             
-        # ২. পাসওয়ার্ড (S)
-        for k, v in state.get("mikrotik_secrets", {}).items():
-            rows_data.append(["S", k, "", v.get('password', '')])
-            
-        # ৩. মেয়াদ শেষের ডেটা (E)
-        for k, v in state.get("expiry_warned", {}).items():
-            rows_data.append(["E", k, "", str(v)])
-            
-        if rows_data:
-            # ✅ পুরো ডেটা একসাথে A, B, C, D কলামে পেস্ট করা
-            ws.update(values=rows_data, range_name="A2", value_input_option="USER_ENTERED")
+        # ✅ old info ট্যাব ক্লিয়ার করে হুবহু am internet এর ডেটা (A to Z) পেস্ট করা
+        state_ws.clear()
+        state_ws.update(values=all_values, range_name="A1", value_input_option="USER_ENTERED")
             
         return None
     except Exception as e: 
         return str(e)
 
 def load_state():
+    # বট নিজের মেমোরি হিসেবে am internet ট্যাব ব্যবহার করবে
     try:
-        gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON))
-        sh = gc.open_by_key(SPREADSHEET_ID)
-        ws = sh.worksheet(STATE_SHEET_NAME)
-        
-        all_rows = ws.get_all_values()
-        if len(all_rows) <= 1: 
-            return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
+        ws = get_data_sheet()
+        all_values = ws.get_all_values()
         
         state = {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
+        if len(all_values) < 5: return state
         
-        # ২ নাম্বার রো থেকে ডেটা রিড করা (১ নাম্বারে হেডার)
-        for row in all_rows[1:]:
-            if len(row) >= 3:
-                row_type = row[0]
-                ip_val = row[1]
-                name = row[2]
-                extra_data = row[3] if len(row) > 3 else ""
+        headers = [str(h).strip().lower() for h in all_values[2]]
+        if 'ip' not in headers: return state
+        
+        ip_idx = headers.index('ip')
+        name_idx = headers.index('name') if 'name' in headers else 1
+        
+        for row in all_values[4:]:
+            if len(row) > ip_idx and row[ip_idx].strip():
+                ip_val = row[ip_idx].strip()
+                name_val = row[name_idx].strip() if len(row) > name_idx else ""
+                state["lines"][ip_val] = {"name": name_val}
                 
-                if row_type == "L":
-                    state["lines"][ip_val] = {"name": name}
-                elif row_type == "S":
-                    state["mikrotik_secrets"][ip_val] = {"password": extra_data}
-                elif row_type == "E":
-                    state["expiry_warned"][ip_val] = (extra_data == "True")
-                    
         return state
     except Exception as e: 
         print("State read error:", e)
-    return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
+        return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
 
 def load_excel():
     try:
@@ -157,12 +135,10 @@ def load_excel():
         if len(all_values) < 5: 
             return None, None, 0, "শিটে পর্যাপ্ত ডেটা নেই"
         
-        # ৩ নম্বর রো (ইনডেক্স ২) থেকে হেডার নিচ্ছি
         headers = [str(h).strip().lower() for h in all_values[2]]
         if 'ip' not in headers:
              return None, None, 0, "শিটের ৩ নম্বর রো-তে 'ip' কলাম পাওয়া যায়নি"
              
-        # ৫ নম্বর রো (ইনডেক্স ৪) থেকে ডেটা শুরু
         data_rows = all_values[4:] 
         
         ip_idx = headers.index('ip')
@@ -379,6 +355,35 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 await query.message.reply_text("❌ শিট থেকে ডেটা রিড করা যায়নি।")
         except Exception as e:
             await query.message.reply_text(f"❌ **সিঙ্ক এরর:**\n{e}", parse_mode="Markdown")
+
+    elif data == "menu_today_expiry":
+        df, _, _, err = await asyncio.to_thread(load_excel)
+        if err:
+            await query.message.reply_text(f"❌ **শিট এরর:**\n{err}", parse_mode="Markdown")
+            return
+        if df is None: return
+        
+        today = datetime.now(TZ).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+        expired_today = []
+        
+        for _, row in df.iterrows():
+            ip_val = str(row.get('ip', '')).strip()
+            name = str(row.get('name', '')).strip()
+            date_str = str(row.get('date', '')).strip()
+            if not ip_val: continue
+            
+            ed = parse_date_from_string(date_str)
+            if not ed: continue
+                
+            expiry_date = ed + relativedelta(months=1)
+            if expiry_date.date() == today.date():
+                expired_today.append(f"• `{ip_val}` | {name}")
+        
+        if expired_today:
+            msg = "⚠️ **আজকের মেয়াদ শেষ (১ মাস পূর্ণ):**\n\n" + "\n".join(expired_today)
+        else:
+            msg = "✅ আজ কোনো আইপির মেয়াদ শেষ হয়নি।"
+        await query.message.reply_text(msg, parse_mode="Markdown")
 
     elif data == "menu_test_write":
         await query.message.reply_text("⏳ রাইট পারমিশন টেস্ট করা হচ্ছে...")
