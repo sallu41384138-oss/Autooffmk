@@ -61,7 +61,6 @@ def get_main_menu():
          InlineKeyboardButton("⚠️ মেয়াদ শেষের তালিকা", callback_data="menu_expiry")],
         [InlineKeyboardButton("🔴 বন্ধ থাকা আইপি", callback_data="menu_offline"),
          InlineKeyboardButton("🔧 তারিখ ঠিক করুন", callback_data="menu_fixdates")],
-        # ✅ নতুন পারমিশন টেস্ট বাটন
         [InlineKeyboardButton("🧪 পারমিশন টেস্ট করুন", callback_data="menu_test_write")],
         [InlineKeyboardButton("📊 বটের অবস্থা", callback_data="menu_status")]
     ]
@@ -81,24 +80,85 @@ def get_state_sheet():
     except gspread.WorksheetNotFound:
         return sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=1)
 
-def load_state():
-    try:
-        ws = get_state_sheet()
-        val = ws.cell(1, 1).value
-        if val: 
-            parsed = json.loads(val)
-            if isinstance(parsed, dict): return parsed
-    except Exception as e: 
-        print("State read error:", e)
-    return {"lines": {}, "mikrotik_secrets": {}, "warned_dates": {}, "expiry_warned": {}}
-
+# ✅ একদম নতুন ও নিরাপদ সেভ লজিক (কোনো ৪০০ এরর আসবে না)
 def save_state(state):
     try:
         ws = get_state_sheet()
-        ws.update('A1', json.dumps(state, ensure_ascii=False, default=str))
+        
+        # JSON এর বদলে সাধারণ টেক্সট লাইন তৈরি করা হচ্ছে
+        lines_data = ["---LINES---"]
+        for k, v in state.get("lines", {}).items():
+            lines_data.append(f"{k}|{v.get('name', '')}")
+            
+        lines_data.append("---SECRETS---")
+        for k, v in state.get("mikrotik_secrets", {}).items():
+            lines_data.append(f"{k}|{v.get('password', '')}")
+            
+        lines_data.append("---EXPIRY---")
+        for k, v in state.get("expiry_warned", {}).items():
+            lines_data.append(f"{k}|{v}")
+            
+        full_text = "\n".join(lines_data)
+        
+        # গুগল শিটের সেল লিমিট ৫০,০০০। আমরা নিরাপদে ৩০,০০০ অক্ষরে ভাগ করব
+        chunk_size = 30000
+        chunks = [full_text[i:i+chunk_size] for i in range(0, len(full_text), chunk_size)]
+        
+        # আগের সব ডেটা মুছে ফেলা
+        ws.batch_clear(["A1:A100"])
+        
+        # নতুন ডেটা ব্যাচ আপডেট করা
+        updates = []
+        for idx, chunk in enumerate(chunks):
+            cell_name = f"A{idx+1}"
+            updates.append({'range': cell_name, 'values': [[chunk]]})
+            
+        if updates:
+            ws.spreadsheet.values_batch_update({
+                'valueInputOption': 'USER_ENTERED',
+                'data': updates
+            })
+            
         return None
     except Exception as e: 
         return str(e)
+
+def load_state():
+    try:
+        ws = get_state_sheet()
+        all_chunks = ws.col_values(1)
+        if not all_chunks: 
+            return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
+        
+        full_text = "".join(all_chunks)
+        lines = full_text.split("\n")
+        
+        state = {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
+        current_section = None
+        
+        for line in lines:
+            line = line.strip()
+            if not line: continue
+            
+            if line == "---LINES---":
+                current_section = "lines"
+            elif line == "---SECRETS---":
+                current_section = "secrets"
+            elif line == "---EXPIRY---":
+                current_section = "expiry"
+            elif current_section and "|" in line:
+                parts = line.split("|", 1)
+                if current_section == "lines":
+                    state["lines"][parts[0]] = {"name": parts[1]}
+                elif current_section == "secrets":
+                    state["mikrotik_secrets"][parts[0]] = {"password": parts[1]}
+                elif current_section == "expiry":
+                    state["expiry_warned"][parts[0]] = (parts[1] == "True")
+                    
+        return state
+    except Exception as e: 
+        print("State read error:", e)
+    return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
 
 def load_excel():
     try:
@@ -316,7 +376,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 msg = f"✅ ডেটা সিঙ্ক হয়েছে!\n📊 'am internet' থেকে {len(new_lines)} টি আইপি রিড করা হয়েছে।\n"
                 
                 if state_err:
-                    msg = f"⚠️ **ডেটা রিড হয়েছে, কিন্তু 'old info' তে সেভ করা যায়নি!**\n\n❌ **এরর:** {state_err}\n(সম্ভবত সার্ভিস অ্যাকাউন্টের Editor পারমিশন নেই বা শিট লক করা)"
+                    msg = f"⚠️ **ডেটা রিড হয়েছে, কিন্তু 'old info' তে সেভ করা যায়নি!**\n\n❌ **এরর:** {state_err}"
                 else:
                     msg += "💾 'old info' তে সফলভাবে সেভ করা হয়েছে।"
                     if mik_err:
@@ -328,19 +388,23 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             await query.message.reply_text(f"❌ **সিঙ্ক এরর:**\n{e}", parse_mode="Markdown")
 
-    # ✅ পারমিশন টেস্ট হ্যান্ডলার
     elif data == "menu_test_write":
         await query.message.reply_text("⏳ রাইট পারমিশন টেস্ট করা হচ্ছে...")
         try:
             def test_write():
                 ws = get_state_sheet()
-                ws.update('B1', f"Test Write Success - {datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S')}")
+                ws.spreadsheet.values_batch_update({
+                    'valueInputOption': 'USER_ENTERED',
+                    'data': [
+                        {'range': 'B1', 'values': [[f"Test Write Success - {datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S')}"]]}
+                    ]
+                })
                 return True
             
             await asyncio.to_thread(test_write)
-            await query.message.reply_text("✅ **সফল!** বট সফলভাবে 'old info' ট্যাবে ডেটা লিখতে পেরেছে। আপনার পারমিশন ঠিক আছে।")
+            await query.message.reply_text("✅ **সফল!** বট সফলভাবে 'old info' ট্যাবে ডেটা লিখতে পেরেছে। আপনার পারমিশন ১০০% ঠিক আছে।")
         except Exception as e:
-            await query.message.reply_text(f"❌ **রাইট পারমিশন ব্যর্থ:**\n{e}\n\nঅনুগ্রহ করে গুগল শিটে সার্ভিস অ্যাকাউন্টের ইমেইলটি Editor হিসেবে অ্যাড করুন।")
+            await query.message.reply_text(f"❌ **রাইট পারমিশন ব্যর্থ:**\n{e}")
 
     elif data == "show_all_pass":
         try:
@@ -589,7 +653,7 @@ async def watch_job(context: ContextTypes.DEFAULT_TYPE):
     state_err = await asyncio.to_thread(save_state, state)
     if state_err:
         bot = Bot(token=TELEGRAM_TOKEN)
-        await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=f"❌ **old info আপডেট এরর:**\n{state_err}\n(সম্ভবত গুগল শিটের পারমিশন সমস্যা)", parse_mode="Markdown")
+        await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=f"❌ **old info আপডেট এরর:**\n{state_err}", parse_mode="Markdown")
 
 # ---------- মেইন ----------
 def main():
