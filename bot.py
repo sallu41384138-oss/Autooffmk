@@ -80,44 +80,37 @@ def get_state_sheet():
     except gspread.WorksheetNotFound:
         return sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=1)
 
-# ✅ একদম নতুন ও নিরাপদ সেভ লজিক (কোনো ৪০০ এরর আসবে না)
+# ✅ ডেটা কেটে না যাওয়ার জন্য Chunked সেভ (শুধুমাত্র old info ট্যাবে)
 def save_state(state):
     try:
         ws = get_state_sheet()
+        lines_data = []
         
-        # JSON এর বদলে সাধারণ টেক্সট লাইন তৈরি করা হচ্ছে
-        lines_data = ["---LINES---"]
+        # ১. আইপি এবং নাম
         for k, v in state.get("lines", {}).items():
-            lines_data.append(f"{k}|{v.get('name', '')}")
+            lines_data.append(f"L|{k}|{v.get('name', '')}")
             
-        lines_data.append("---SECRETS---")
+        # ২. পাসওয়ার্ড
         for k, v in state.get("mikrotik_secrets", {}).items():
-            lines_data.append(f"{k}|{v.get('password', '')}")
+            lines_data.append(f"S|{k}|{v.get('password', '')}")
             
-        lines_data.append("---EXPIRY---")
+        # ৩. মেয়াদ শেষের ডেটা
         for k, v in state.get("expiry_warned", {}).items():
-            lines_data.append(f"{k}|{v}")
+            lines_data.append(f"E|{k}|{v}")
             
         full_text = "\n".join(lines_data)
         
-        # গুগল শিটের সেল লিমিট ৫০,০০০। আমরা নিরাপদে ৩০,০০০ অক্ষরে ভাগ করব
-        chunk_size = 30000
+        # ✅ ডেটাকে ছোট ছোট ভাগে ভাগ করা হচ্ছে (৩৫,০০০ অক্ষরের পর পর)
+        chunk_size = 35000
         chunks = [full_text[i:i+chunk_size] for i in range(0, len(full_text), chunk_size)]
         
-        # আগের সব ডেটা মুছে ফেলা
-        ws.batch_clear(["A1:A100"])
+        # পুরোনো ডেটা ক্লিয়ার করা (শুধু old info ট্যাবের A কলাম)
+        ws.clear()
         
-        # নতুন ডেটা ব্যাচ আপডেট করা
-        updates = []
+        # ✅ একটার পর একটা চাঙ্ক সেভ করা
         for idx, chunk in enumerate(chunks):
             cell_name = f"A{idx+1}"
-            updates.append({'range': cell_name, 'values': [[chunk]]})
-            
-        if updates:
-            ws.spreadsheet.values_batch_update({
-                'valueInputOption': 'USER_ENTERED',
-                'data': updates
-            })
+            ws.update([[chunk]], cell_name)
             
         return None
     except Exception as e: 
@@ -126,34 +119,29 @@ def save_state(state):
 def load_state():
     try:
         ws = get_state_sheet()
+        # A কলামের সব চাঙ্ক রিড করা
         all_chunks = ws.col_values(1)
         if not all_chunks: 
             return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
         
+        # সব চাঙ্ক জোড়া দিয়ে একসাথে করা
         full_text = "".join(all_chunks)
         lines = full_text.split("\n")
         
         state = {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
-        current_section = None
         
         for line in lines:
             line = line.strip()
             if not line: continue
             
-            if line == "---LINES---":
-                current_section = "lines"
-            elif line == "---SECRETS---":
-                current_section = "secrets"
-            elif line == "---EXPIRY---":
-                current_section = "expiry"
-            elif current_section and "|" in line:
-                parts = line.split("|", 1)
-                if current_section == "lines":
-                    state["lines"][parts[0]] = {"name": parts[1]}
-                elif current_section == "secrets":
-                    state["mikrotik_secrets"][parts[0]] = {"password": parts[1]}
-                elif current_section == "expiry":
-                    state["expiry_warned"][parts[0]] = (parts[1] == "True")
+            parts = line.split("|")
+            if len(parts) >= 3:
+                if parts[0] == "L":
+                    state["lines"][parts[1]] = {"name": parts[2]}
+                elif parts[0] == "S":
+                    state["mikrotik_secrets"][parts[1]] = {"password": parts[2]}
+                elif parts[0] == "E":
+                    state["expiry_warned"][parts[1]] = (parts[2] == "True")
                     
         return state
     except Exception as e: 
@@ -165,13 +153,14 @@ def load_excel():
         sheet = get_data_sheet()
         all_values = sheet.get_all_values()
         if len(all_values) < 4: 
-            return None, None, 0, "শিটে পর্যাপ্ত ডেটা নেই (৪ লাইনের কম)"
+            return None, None, 0, "শিটে পর্যাপ্ত ডেটা নেই"
         
         headers = [str(h).strip().lower() for h in all_values[2]]
         if 'ip' not in headers:
              return None, None, 0, "শিটের ৩ নম্বর রো-তে 'ip' কলাম পাওয়া যায়নি"
              
-        data_rows = all_values[3:]
+        # ৫ নম্বর রো (ইনডেক্স ৪) থেকে ডেটা শুরু
+        data_rows = all_values[4:] 
         
         ip_idx = headers.index('ip')
         total_ips = sum(1 for row in data_rows if len(row) > ip_idx and str(row[ip_idx]).strip() != "")
@@ -292,7 +281,7 @@ def fix_all_dates_in_sheet(state):
     old_warned = state.get("warned_dates", {})
     new_warned = {}
 
-    for i, row in enumerate(all_values[3:], start=4):
+    for i, row in enumerate(all_values[4:], start=5):
         if len(row) < addr_col_idx or len(row) < ip_col_idx: continue
         ip_val = row[ip_col_idx - 1]
         old_date = row[addr_col_idx - 1]
@@ -393,16 +382,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         try:
             def test_write():
                 ws = get_state_sheet()
-                ws.spreadsheet.values_batch_update({
-                    'valueInputOption': 'USER_ENTERED',
-                    'data': [
-                        {'range': 'B1', 'values': [[f"Test Write Success - {datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S')}"]]}
-                    ]
-                })
+                ws.update([["Test Write Success"]], "B1")
                 return True
             
             await asyncio.to_thread(test_write)
-            await query.message.reply_text("✅ **সফল!** বট সফলভাবে 'old info' ট্যাবে ডেটা লিখতে পেরেছে। আপনার পারমিশন ১০০% ঠিক আছে।")
+            await query.message.reply_text("✅ **সফল!** বট সফলভাবে 'old info' ট্যাবে ডেটা লিখতে পেরেছে।")
         except Exception as e:
             await query.message.reply_text(f"❌ **রাইট পারমিশন ব্যর্থ:**\n{e}")
 
