@@ -51,6 +51,7 @@ def run_web():
     port = int(os.environ.get("PORT", 8080))
     serve(web_app, host='0.0.0.0', port=port)
 
+# ---------- মেইন মেনু বাটন ----------
 def get_main_menu():
     keyboard = [
         [InlineKeyboardButton("🔄 ম্যানুয়াল চেক", callback_data="menu_check"),
@@ -313,7 +314,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             chunk = f"📋 **সকল পিপিপি সিক্রেট** (মোট: {len(all_secrets)} টি)\n\n"
             for s in all_secrets:
                 line = f"• `{s.get('name')}` ➡️ `{s.get('password')}`\n"
-                if len(chunk) + len(line) > 3800:
+                if len(chunk) + len(line) > 2000:
                     await query.message.reply_text(chunk, parse_mode="Markdown")
                     chunk = line
                 else: chunk += line
@@ -345,7 +346,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if expiring:
                 chunk = "⚠️ **আগামী ৭ দিনের মধ্যে মেয়াদ শেষ হবে:**\n\n"
                 for line in expiring:
-                    if len(chunk) + len(line) > 3800:
+                    if len(chunk) + len(line) > 2000:
                         await query.message.reply_text(chunk, parse_mode="Markdown")
                         chunk = line + "\n"
                     else: chunk += line + "\n"
@@ -363,7 +364,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     chunk = f"🔴 **বর্তমানে বন্ধ থাকা আইপি** (মোট: {len(offline)} টি):\n\n"
                     for ip in offline:
                         line = f"• `{ip}`\n"
-                        if len(chunk) + len(line) > 3800:
+                        if len(chunk) + len(line) > 2000:
                             await query.message.reply_text(chunk, parse_mode="Markdown")
                             chunk = line
                         else: chunk += line
@@ -384,31 +385,32 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 
             save_state(state)
             
-            msg = f"🔧 **তারিখ সংশোধন রিপোর্ট**\n"
-            msg += f"📊 **শিটে মোট আইপি:** {cnt + len(missing) + len(warn)} টি\n\n" 
+            msg = f"🔧 তারিখ সংশোধন রিপোর্ট\n"
+            msg += f"📊 শিটে মোট আইপি: {cnt + len(missing) + len(warn)} টি\n\n" 
             
             if cnt > 0:
-                msg += f"✅ **সংশোধিত ({cnt}):**\n"
+                msg += f"✅ সংশোধিত ({cnt}):\n"
                 for r in fixed:
-                    msg += f"• `{r['ip']}`: {r['old']} ➡️ {r['new']}\n"
+                    msg += f"• {r['ip']}: {r['old']} ➡️ {r['new']}\n"
                 msg += "\n"
 
             if missing:
-                msg += f"⚠️ **তারিখ নেই ({len(missing)}):**\n"
+                msg += f"⚠️ তারিখ নেই ({len(missing)}):\n"
                 for r in missing:
-                    msg += f"• `{r['ip']}` (সারি {r['row']})\n"
+                    msg += f"• {r['ip']} (সারি {r['row']})\n"
                 msg += "\n"
 
             if warn:
-                msg += f"❌ **ভুল তারিখ ({len(warn)}):**\n"
+                msg += f"❌ ভুল তারিখ ({len(warn)}):\n"
                 for r in warn:
-                    msg += f"• `{r['ip']}`: {r['old']}\n"
+                    msg += f"• {r['ip']}: {r['old']}\n"
 
             if cnt == 0 and not missing and not warn:
                 msg += "✅ সব তারিখ সঠিক আছে!"
                 
-            for i in range(0, len(msg), 4000):
-                await query.message.reply_text(msg[i:i+4000], parse_mode="Markdown")
+            # ✅ ২০০০ অক্ষর পর পর মেসেজ পাঠানো হচ্ছে
+            for i in range(0, len(msg), 2000):
+                await query.message.reply_text(msg[i:i+2000])
 
         elif data == "menu_status":
             _, _, total_ips, _ = await asyncio.to_thread(load_excel)
@@ -416,7 +418,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text(f"🤖 **বটের অবস্থা**\n🟢 চলমান\n📊 শিটে মোট আইপি: `{total_ips}` টি\n⏰ বর্তমান সময় (ঢাকা): `{now_tz.strftime('%I:%M %p, %d-%m-%Y')}`\n⏰ বন্ধ হওয়ার সময়: `{OFF_TIME}`", parse_mode="Markdown")
 
     except Exception as e:
-        # ✅ যেকোনো আনচেকড এরর এখানে ধরা পড়বে এবং ইউজারকে জানানো হবে
         await query.message.reply_text(f"❌ **একটি অপ্রত্যাশিত সমস্যা হয়েছে:**\n`{str(e)}`", parse_mode="Markdown")
 
 async def send_report(msg_obj, disabled_list, total_checked, free_skipped, not_matched):
@@ -466,7 +467,7 @@ async def daily_job(context: ContextTypes.DEFAULT_TYPE):
         else:
             await context.bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=f"⚠️ অটো চেক ব্যর্থ: {msg}")
     except Exception as e:
-        await context.bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=f"❌ অটো জব এরোর: {e}")
+        await context.bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=f"❌ অটো জব এরর: {e}")
 
 async def watch_job(context: ContextTypes.DEFAULT_TYPE):
     try:
