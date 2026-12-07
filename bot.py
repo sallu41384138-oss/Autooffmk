@@ -78,39 +78,41 @@ def get_state_sheet():
     try:
         return sh.worksheet(STATE_SHEET_NAME)
     except gspread.WorksheetNotFound:
-        return sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=1)
+        return sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=4)
 
-# ✅ ডেটা কেটে না যাওয়ার জন্য Chunked সেভ (শুধুমাত্র old info ট্যাবে)
+# ✅ A, B, C, D কলামে পাশাপাশি সেভ করার ফাংশন
 def save_state(state):
     try:
-        ws = get_state_sheet()
-        lines_data = []
+        gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON))
+        sh = gc.open_by_key(SPREADSHEET_ID)
         
-        # ১. আইপি এবং নাম
-        for k, v in state.get("lines", {}).items():
-            lines_data.append(f"L|{k}|{v.get('name', '')}")
+        try:
+            ws = sh.worksheet(STATE_SHEET_NAME)
+        except gspread.WorksheetNotFound:
+            ws = sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=4)
             
-        # ২. পাসওয়ার্ড
-        for k, v in state.get("mikrotik_secrets", {}).items():
-            lines_data.append(f"S|{k}|{v.get('password', '')}")
-            
-        # ৩. মেয়াদ শেষের ডেটা
-        for k, v in state.get("expiry_warned", {}).items():
-            lines_data.append(f"E|{k}|{v}")
-            
-        full_text = "\n".join(lines_data)
-        
-        # ✅ ডেটাকে ছোট ছোট ভাগে ভাগ করা হচ্ছে (৩৫,০০০ অক্ষরের পর পর)
-        chunk_size = 35000
-        chunks = [full_text[i:i+chunk_size] for i in range(0, len(full_text), chunk_size)]
-        
-        # পুরোনো ডেটা ক্লিয়ার করা (শুধু old info ট্যাবের A কলাম)
+        # আগের ডেটা মুছে ফেলা
         ws.clear()
         
-        # ✅ একটার পর একটা চাঙ্ক সেভ করা
-        for idx, chunk in enumerate(chunks):
-            cell_name = f"A{idx+1}"
-            ws.update([[chunk]], cell_name)
+        # হেডার তৈরি করা
+        ws.append_row(["Type", "IP", "Name", "Password/Data"])
+        
+        rows_data = []
+        # ১. আইপি এবং নাম (L)
+        for k, v in state.get("lines", {}).items():
+            rows_data.append(["L", k, v.get('name', ''), ""])
+            
+        # ২. পাসওয়ার্ড (S)
+        for k, v in state.get("mikrotik_secrets", {}).items():
+            rows_data.append(["S", k, "", v.get('password', '')])
+            
+        # ৩. মেয়াদ শেষের ডেটা (E)
+        for k, v in state.get("expiry_warned", {}).items():
+            rows_data.append(["E", k, "", str(v)])
+            
+        if rows_data:
+            # ✅ পুরো ডেটা একসাথে A, B, C, D কলামে পেস্ট করা
+            ws.update(values=rows_data, range_name="A2", value_input_option="USER_ENTERED")
             
         return None
     except Exception as e: 
@@ -118,30 +120,30 @@ def save_state(state):
 
 def load_state():
     try:
-        ws = get_state_sheet()
-        # A কলামের সব চাঙ্ক রিড করা
-        all_chunks = ws.col_values(1)
-        if not all_chunks: 
-            return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
+        gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON))
+        sh = gc.open_by_key(SPREADSHEET_ID)
+        ws = sh.worksheet(STATE_SHEET_NAME)
         
-        # সব চাঙ্ক জোড়া দিয়ে একসাথে করা
-        full_text = "".join(all_chunks)
-        lines = full_text.split("\n")
+        all_rows = ws.get_all_values()
+        if len(all_rows) <= 1: 
+            return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
         
         state = {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
         
-        for line in lines:
-            line = line.strip()
-            if not line: continue
-            
-            parts = line.split("|")
-            if len(parts) >= 3:
-                if parts[0] == "L":
-                    state["lines"][parts[1]] = {"name": parts[2]}
-                elif parts[0] == "S":
-                    state["mikrotik_secrets"][parts[1]] = {"password": parts[2]}
-                elif parts[0] == "E":
-                    state["expiry_warned"][parts[1]] = (parts[2] == "True")
+        # ২ নাম্বার রো থেকে ডেটা রিড করা (১ নাম্বারে হেডার)
+        for row in all_rows[1:]:
+            if len(row) >= 3:
+                row_type = row[0]
+                ip_val = row[1]
+                name = row[2]
+                extra_data = row[3] if len(row) > 3 else ""
+                
+                if row_type == "L":
+                    state["lines"][ip_val] = {"name": name}
+                elif row_type == "S":
+                    state["mikrotik_secrets"][ip_val] = {"password": extra_data}
+                elif row_type == "E":
+                    state["expiry_warned"][ip_val] = (extra_data == "True")
                     
         return state
     except Exception as e: 
@@ -152,9 +154,10 @@ def load_excel():
     try:
         sheet = get_data_sheet()
         all_values = sheet.get_all_values()
-        if len(all_values) < 4: 
+        if len(all_values) < 5: 
             return None, None, 0, "শিটে পর্যাপ্ত ডেটা নেই"
         
+        # ৩ নম্বর রো (ইনডেক্স ২) থেকে হেডার নিচ্ছি
         headers = [str(h).strip().lower() for h in all_values[2]]
         if 'ip' not in headers:
              return None, None, 0, "শিটের ৩ নম্বর রো-তে 'ip' কলাম পাওয়া যায়নি"
@@ -267,7 +270,7 @@ def fix_all_dates_in_sheet(state):
     if df is None: return 0, [], [], total_ips, f"শিট এরর: {err}"
 
     all_values = sheet.get_all_values()
-    if len(all_values) < 4: return 0, [], [], total_ips, "শিটে পর্যাপ্ত ডেটা নেই"
+    if len(all_values) < 5: return 0, [], [], total_ips, "শিটে পর্যাপ্ত ডেটা নেই"
     
     headers = [str(h).strip().lower() for h in all_values[2]]
     try:
