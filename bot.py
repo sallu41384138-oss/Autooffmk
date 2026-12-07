@@ -81,7 +81,6 @@ def get_state_sheet():
     except gspread.WorksheetNotFound:
         return sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=4)
 
-# ✅ সঠিকভাবে A, B, C, D কলামে সেভ এবং ওয়ার্নিং মেমোরি রাখা
 def save_state(state):
     try:
         gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON))
@@ -101,7 +100,6 @@ def save_state(state):
         for k, v in state.get("mikrotik_secrets", {}).items():
             rows_data.append(["S", k, "", v.get('password', '')])
         for k, v in state.get("expiry_warned", {}).items():
-            # ✅ True/False সঠিকভাবে সেভ হবে
             rows_data.append(["E", k, "", str(v)])
             
         if rows_data:
@@ -135,7 +133,6 @@ def load_state():
                 elif row_type == "S":
                     state["mikrotik_secrets"][ip_val] = {"password": extra_data}
                 elif row_type == "E":
-                    # ✅ True/False সঠিকভাবে রিড হবে
                     state["expiry_warned"][ip_val] = (extra_data.lower() == "true")
                     
         return state
@@ -143,6 +140,7 @@ def load_state():
         print("State read error:", e)
     return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
 
+# ✅ মোবাইল নম্বরের সামনে 0 যোগ করা লজিকসহ ডেটা রিড
 def load_excel():
     try:
         sheet = get_data_sheet()
@@ -157,6 +155,15 @@ def load_excel():
         data_rows = all_values[4:] 
         
         ip_idx = headers.index('ip')
+        mob_idx = headers.index('mob') if 'mob' in headers else -1
+        
+        # ✅ মোবাইল নম্বরের সামনে ০ যোগ করা
+        for row in data_rows:
+            if mob_idx != -1 and len(row) > mob_idx:
+                mob = str(row[mob_idx]).strip()
+                if mob and not mob.startswith('0') and len(mob) > 5: # চেক করা হলো এটি আসলেই নম্বর কিনা
+                    row[mob_idx] = f"0{mob}"
+
         total_ips = sum(1 for row in data_rows if len(row) > ip_idx and str(row[ip_idx]).strip() != "")
         
         df = pd.DataFrame(data_rows, columns=headers)
@@ -377,7 +384,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             await query.message.reply_text(f"❌ **সিঙ্ক এরর:**\n{e}", parse_mode="Markdown")
 
-    # ✅ মেয়াদ শেষের তালিকা (ইউজার ইনপুট)
     elif data == "menu_expiry":
         await query.message.reply_text("📅 **অনুগ্রহ করে দিন এবং মাস লিখুন (যেমন: 11.08, 08/12, 8-12)**")
         context.user_data['waiting_for_expiry_date'] = True
@@ -391,10 +397,12 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         
         today = datetime.now(TZ).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
         expired_today = []
+        kb = []
         
         for _, row in df.iterrows():
             ip_val = str(row.get('ip', '')).strip()
             name = str(row.get('name', '')).strip()
+            mob = str(row.get('mob', '')).strip()
             date_str = str(row.get('date', '')).strip()
             if not ip_val: continue
             
@@ -403,13 +411,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 
             expiry_date = ed + relativedelta(months=1)
             if expiry_date.date() == today.date():
-                expired_today.append(f"• `{ip_val}` | {name}")
+                expired_today.append(f"• `{ip_val}` | {name} | 📞 `{mob}`")
+                kb.append([InlineKeyboardButton(f"📞 কল করুন {mob}", url=f"tel:{mob}")])
         
         if expired_today:
             msg = "⚠️ **আজকের মেয়াদ শেষ (১ মাস পূর্ণ):**\n\n" + "\n".join(expired_today)
         else:
             msg = "✅ আজ কোনো আইপির মেয়াদ শেষ হয়নি।"
-        await query.message.reply_text(msg, parse_mode="Markdown")
+            
+        kb.append([InlineKeyboardButton("🔙 মেইন মেনু", callback_data="menu_status")])
+        await query.message.reply_text(msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
 
     elif data == "menu_test_write":
         await query.message.reply_text("⏳ রাইট পারমিশন টেস্ট করা হচ্ছে...")
@@ -514,23 +525,28 @@ async def send_report(msg_obj, disabled_list, total_checked, free_skipped, not_m
     text += f"🔍 **শিটে মোট আইপি:** {total_checked} টি\n"
     text += f"🆓 ফ্রি লাইন: {free_skipped} | 🔴 বন্ধ করা হয়েছে: {len(disabled_list)}\n\n"
     
+    kb = []
+    
     if disabled_list:
         text += "**🔴 বন্ধ করা হয়েছে (১ মাস পূর্ণ):**\n"
         for item in disabled_list:
-            text += f"• `{item['ip']}` | {item['name']} | মেয়াদ: {item['date']}\n"
+            text += f"• `{item['ip']}` | {item['name']} | 📞 `{item['mob']}`\n"
+            kb.append([InlineKeyboardButton(f"📞 কল করুন {item['mob']}", url=f"tel:{item['mob']}")])
+            kb.append([InlineKeyboardButton(f"🟢 চালু করুন {item['ip']}", callback_data=f"on|{item['ip']}")])
             
     if not_matched:
         text += "\n**⚠️ এক্সেলে আছে, কিন্তু মাইক্রোটিকে নেই:**\n"
         for item in not_matched:
-            text += f"• `{item['ip']}` | {item['name']}\n"
+            text += f"• `{item['ip']}` | {item['name']} | 📞 `{item['mob']}`\n"
+            kb.append([InlineKeyboardButton(f"📞 কল করুন {item['mob']}", url=f"tel:{item['mob']}")])
             
     if not disabled_list and not not_matched:
         text += "✅ আজ কোনো নতুন আইপি বন্ধ হয়নি।"
     
-    kb = [[InlineKeyboardButton(f"🟢 চালু করুন {item['ip']}", callback_data=f"on|{item['ip']}")] for item in disabled_list[:8]]
     kb.append([InlineKeyboardButton("🔙 মেইন মেনু", callback_data="menu_status")])
     
-    await msg_obj.reply_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
+    for i in range(0, len(text), 4000):
+        await msg_obj.reply_text(text[i:i+4000], parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb) if i+4000 >= len(text) else None)
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
     await update.message.reply_text("👋 স্বাগতম! নিচের বাটনগুলো ব্যবহার করুন:", reply_markup=get_main_menu())
@@ -543,7 +559,6 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
         context.user_data['waiting_for_expiry_date'] = False
         
         try:
-            # ডট, স্ল্যাশ বা ড্যাশ যাই থাকুক, সেটাকে ড্যাশে রূপান্তর করে স্প্লিট করা
             clean_text = re.sub(r'[.\-=/ ]+', '-', text)
             parts = clean_text.split('-')
             
@@ -562,9 +577,12 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 return
                 
             expiring = []
+            kb = []
+            
             for _, row in df.iterrows():
                 ip_val = str(row.get('ip', '')).strip()
                 name = str(row.get('name', '')).strip()
+                mob = str(row.get('mob', '')).strip()
                 date_str = str(row.get('date', '')).strip()
                 if not ip_val: continue
                 
@@ -573,15 +591,17 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                     
                 expiry_date = ed + relativedelta(months=1)
                 
-                # ✅ শুধু দিন এবং মাস মিলিয়ে দেখা
                 if expiry_date.day == day and expiry_date.month == month:
-                    expiring.append(f"• `{ip_val}` | {name} | মূল তারিখ: {ed.strftime('%d-%m-%Y')}")
+                    expiring.append(f"• `{ip_val}` | {name} | 📞 `{mob}` | মূল তারিখ: {ed.strftime('%d-%m-%Y')}")
+                    kb.append([InlineKeyboardButton(f"📞 কল করুন {mob}", url=f"tel:{mob}")])
             
             if expiring:
                 msg = f"📅 **{day:02d}-{month:02d} তারিখে (যেকোনো বছর) মেয়াদ শেষ হবে:**\n\n" + "\n".join(expiring)
             else:
                 msg = f"✅ {day:02d}-{month:02d} তারিখে কোনো আইপির মেয়াদ শেষ হবে না।"
-            await update.message.reply_text(msg, parse_mode="Markdown")
+                
+            kb.append([InlineKeyboardButton("🔙 মেইন মেনু", callback_data="menu_status")])
+            await update.message.reply_text(msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
             
         except (ValueError, IndexError):
             await update.message.reply_text("❌ **ভুল ফরম্যাট!** অনুগ্রহ করে দিন এবং মাস লিখুন (যেমন: `11.08`, `08/12` বা `8-12`)।")
@@ -664,13 +684,13 @@ async def watch_job(context: ContextTypes.DEFAULT_TYPE):
         t = "➕ **নতুন পিপিপি সিক্রেট**\n\n" + "\n".join(f"• `{n}` ➡️ পাসওয়ার্ড: `{new_secrets[n]['password']}`" for n in mt_added)
         await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=t, parse_mode="Markdown")
 
-    # ✅ বারবার ওয়ার্নিং বন্ধ করার লজিক (একবার ওয়ার্নিং দিয়ে সেভ করে রাখবে)
     expiry_warned = state.get("expiry_warned", {})
     today = datetime.now(TZ).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
     
     for _, row in df.iterrows():
         ip_val = str(row.get('ip', '')).strip()
         name = str(row.get('name', '')).strip()
+        mob = str(row.get('mob', '')).strip()
         date_str = str(row.get('date', '')).strip()
         if not ip_val: continue
         
@@ -682,13 +702,12 @@ async def watch_job(context: ContextTypes.DEFAULT_TYPE):
         
         if 0 <= days_left <= 3:
             warn_key = f"{ip_val}_{expiry_date.strftime('%Y-%m')}"
-            # ✅ যদি ওয়ার্নিং লিস্টে না থাকে, তবেই মেসেজ দেবে
             if warn_key not in expiry_warned:
                 bot = Bot(token=TELEGRAM_TOKEN)
-                t = f"⚠️ **মেয়াদ শেষের সতর্কবার্তা**\n\n• আইপি: `{ip_val}`\n• নাম: {name}\n• মেয়াদ শেষ হবে: {expiry_date.strftime('%d-%m-%Y')}\n\n⏳ আর মাত্র **{days_left} দিন** বাকি আছে!"
-                await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=t, parse_mode="Markdown")
+                t = f"⚠️ **মেয়াদ শেষের সতর্কবার্তা**\n\n• আইপি: `{ip_val}`\n• নাম: {name}\n• 📞 মোবাইল: `{mob}`\n• মেয়াদ শেষ হবে: {expiry_date.strftime('%d-%m-%Y')}\n\n⏳ আর মাত্র **{days_left} দিন** বাকি আছে!"
+                kb = [[InlineKeyboardButton(f"📞 কল করুন {mob}", url=f"tel:{mob}")]]
+                await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=t, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
                 
-                # ✅ ওয়ার্নিং লিস্টে সেভ করা (যাতে পরেরবার আর না আসে)
                 expiry_warned[warn_key] = True
 
     state["lines"] = new_lines
