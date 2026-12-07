@@ -38,7 +38,6 @@ TELEGRAM_CHAT_ID = os.getenv("TELEGRAM_CHAT_ID")
 OFF_TIME = os.getenv("OFF_TIME", "00:00")
 WATCH_INTERVAL = int(os.getenv("WATCH_INTERVAL", "120"))
 
-# ✅ বাংলাদেশের টাইমজোন সেট করা হলো
 TZ = pytz.timezone('Asia/Dhaka')
 # =============================================
 
@@ -141,12 +140,10 @@ def enable_line(ip_val):
     except Exception as e:
         return False, f"❌ সংযোগে সমস্যা: {e}"
 
-# ---------- ✅ নতুন শক্তিশালী ডেট পার্সার ----------
+# ---------- ডেট লজিক ----------
 def parse_date_from_string(text):
     if pd.isna(text) or str(text).strip() == "": return None
     s = str(text).strip()
-    
-    # ১. শিটের সাধারণ ফরম্যাট (dd.mm.yy বা dd.mm.yyyy)
     m = re.search(r'(\d{1,2})[.\-=/ ](\d{1,2})[.\-=/ ](\d{2,4})', s)
     if m:
         d, mo, y = m.groups()
@@ -154,7 +151,6 @@ def parse_date_from_string(text):
         try: return datetime(int(y), int(mo), int(d))
         except ValueError: return None
 
-    # ২. Google Sheets এর ডিফল্ট ডেট ফরম্যাট (yyyy-mm-dd বা mm/dd/yyyy)
     try:
         return date_parser.parse(s)
     except:
@@ -178,7 +174,6 @@ def check_and_disable():
     except Exception as e:
         return [], total_ips, 0, []
 
-    # ✅ এশিয়া/ঢাকা টাইমজোন থেকে আজকের তারিখ নেওয়া হচ্ছে
     today = datetime.now(TZ).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
     disabled, not_matched, free_skip = [], [], 0
 
@@ -196,7 +191,6 @@ def check_and_disable():
         ed = parse_date_from_string(date_str)
         if ed is None: continue
 
-        # ১ মাস পূর্ণ হওয়ার লজিক
         expiry_date = ed + relativedelta(months=1)
 
         if today > expiry_date:
@@ -217,7 +211,7 @@ def check_and_disable():
     pool.disconnect()
     return disabled, total_ips, free_skip, not_matched
 
-# ---------- ডেট ফিক্সিং ----------
+# ---------- ডেট ফিক্সিং (BATCH UPDATE) ----------
 def fix_all_dates_in_sheet(state):
     df, sheet, total_ips = load_excel()
     if df is None or 'date' not in df.columns: return 0, [], [], total_ips
@@ -236,6 +230,9 @@ def fix_all_dates_in_sheet(state):
     old_warned = state.get("warned_dates", {})
     new_warned = {}
 
+    # ⚡ Batch আপডেটের জন্য লিস্ট তৈরি
+    cells_to_update = []
+
     for i, row in enumerate(all_values[3:], start=4):
         if len(row) < addr_col_idx or len(row) < ip_col_idx: continue
         
@@ -252,16 +249,22 @@ def fix_all_dates_in_sheet(state):
         if parsed:
             new_date = parsed.strftime("%d.%m.%Y")
             if new_date != old_date:
-                try:
-                    sheet.update_cell(i, addr_col_idx, new_date)
-                    fixed_records.append({"row": i, "ip": ip_val, "old": old_date, "new": new_date})
-                except: pass
+                # সরাসরি আপডেট না করে লিস্টে যোগ করা
+                cells_to_update.append(gspread.Cell(i, addr_col_idx, new_date))
+                fixed_records.append({"row": i, "ip": ip_val, "old": old_date, "new": new_date})
         else:
             if str(old_date).lower() != 'free':
                 row_key = str(i)
                 if old_warned.get(row_key) != str(old_date):
                     warn_records.append({"row": i, "ip": ip_val, "old": old_date})
                 new_warned[row_key] = str(old_date)
+
+    # ⚡ একসাথে সব সেলে আপডেট করা (খুব দ্রুত)
+    if cells_to_update:
+        try:
+            sheet.update_cells(cells_to_update)
+        except Exception as e:
+            print(f"Batch update failed: {e}")
 
     state["warned_dates"] = new_warned
     return len(fixed_records), fixed_records, missing_date_records, warn_records
@@ -270,7 +273,8 @@ def fix_all_dates_in_sheet(state):
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data
-    await query.answer("প্রসেস হচ্ছে...")
+    # ⚡ টেলিগ্রামে সাথে সাথে লোডিং বন্ধ করার সিগন্যাল
+    await query.answer("প্রসেস হচ্ছে, অপেক্ষা করুন...")
 
     if data.startswith("on|"):
         ip_val = data.split("|")[1]
@@ -278,6 +282,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         await query.edit_message_text(msg, parse_mode="Markdown")
 
     elif data == "menu_check":
+        await query.message.reply_text("⏳ চেক করা হচ্ছে, অপেক্ষা করুন...")
         disabled, total, free_skip, not_matched = await asyncio.to_thread(check_and_disable)
         await send_report(query.message, disabled, total, free_skip, not_matched)
 
@@ -306,6 +311,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text(f"❌ সিঙ্ক ব্যর্থ: {e}")
 
     elif data == "show_all_pass":
+        await query.message.reply_text("⏳ মাইক্রোটিক থেকে ডেটা আনা হচ্ছে...")
         try:
             pool, api = get_mikrotik()
             all_secrets = api.get_resource('/ppp/secret').get()
@@ -324,6 +330,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if chunk.strip(): await query.message.reply_text(chunk, parse_mode="Markdown")
 
     elif data == "menu_expiry":
+        await query.message.reply_text("⏳ মেয়াদ শেষের তালিকা তৈরি হচ্ছে...")
         df, _, _ = await asyncio.to_thread(load_excel)
         if df is None: return
         today = datetime.now(TZ).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
@@ -355,6 +362,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text("✅ আগামী ৭ দিনের মধ্যে কোনো আইপির মেয়াদ শেষ হচ্ছে না।")
 
     elif data == "menu_offline":
+        await query.message.reply_text("⏳ বন্ধ থাকা আইপির তালিকা আনা হচ্ছে...")
         try:
             pool, api = get_mikrotik()
             secrets = api.get_resource('/ppp/secret').get()
@@ -375,6 +383,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             await query.message.reply_text(f"❌ মাইক্রোটিক সংযোগ ব্যর্থ: {e}")
 
     elif data == "menu_fixdates":
+        await query.message.reply_text("⏳ তারিখ ঠিক করা হচ্ছে, একটু অপেক্ষা করুন...")
         state = load_state()
         cnt, fixed, missing, warn = await asyncio.to_thread(fix_all_dates_in_sheet, state)
         save_state(state)
@@ -531,7 +540,6 @@ def main():
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    # ✅ বাংলাদেশ সময় রাত ১২টায় অফ হবে
     app.job_queue.run_daily(daily_job, time=datetime.strptime(OFF_TIME, "%H:%M").time())
     app.job_queue.run_repeating(watch_job, interval=WATCH_INTERVAL, first=10)
 
