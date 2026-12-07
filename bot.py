@@ -9,7 +9,7 @@ from dotenv import load_dotenv
 import routeros_api
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.ext import (
-    Application, CallbackQueryHandler, MessageHandler, filters, ContextTypes
+    Application, CallbackQueryHandler, MessageHandler, CommandHandler, filters, ContextTypes
 )
 from threading import Thread
 from flask import Flask
@@ -21,7 +21,6 @@ load_dotenv()
 SPREADSHEET_ID = os.getenv("SPREADSHEET_ID")
 GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
 
-# গুগল শিটের ট্যাবের নাম .env থেকে নিচ্ছে
 DATA_SHEET_NAME = os.getenv("DATA_SHEET_NAME", "am internet")
 STATE_SHEET_NAME = os.getenv("STATE_SHEET_NAME", "old info")
 
@@ -46,7 +45,7 @@ def health_check():
 
 def run_web():
     port = int(os.environ.get("PORT", 8080))
-    print(f"Starting web server on port {port}")
+    print(f"Starting web server on port {port}", flush=True)
     serve(web_app, host='0.0.0.0', port=port)
 
 # ---------- মেইন মেনু বাটন ----------
@@ -63,13 +62,13 @@ def get_main_menu():
 def get_data_sheet():
     gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON))
     sh = gc.open_by_key(SPREADSHEET_ID)
-    return sh.worksheet(DATA_SHEET_NAME) # ✅ .env থেকে নাম নিচ্ছে
+    return sh.worksheet(DATA_SHEET_NAME)
 
 def get_state_sheet():
     gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON))
     sh = gc.open_by_key(SPREADSHEET_ID)
     try:
-        return sh.worksheet(STATE_SHEET_NAME) # ✅ .env থেকে নাম নিচ্ছে
+        return sh.worksheet(STATE_SHEET_NAME)
     except gspread.WorksheetNotFound:
         return sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=1)
 
@@ -78,51 +77,55 @@ def load_state():
         ws = get_state_sheet()
         val = ws.cell(1, 1).value
         if val: return json.loads(val)
-    except Exception as e: print(f"State read failed: {e}")
+    except Exception as e: 
+        print(f"State read failed: {e}", flush=True)
     return {"lines": {}, "mikrotik_secrets": {}, "warned_dates": {}}
 
 def save_state(state):
     try:
         ws = get_state_sheet()
         ws.update('A1', json.dumps(state, ensure_ascii=False))
-    except Exception as e: print(f"State save failed: {e}")
+    except Exception as e: 
+        print(f"State save failed: {e}", flush=True)
 
 def load_excel():
     try:
         sheet = get_data_sheet()
-        # get_all_values() দিয়ে সব ডেটা নিচ্ছি (হেডার এরর এড়াতে)
         all_values = sheet.get_all_values()
         
-        # যেহেতু হেডার ৩ নাম্বার রো-তে (ইনডেক্স ২), তাই ৩ নাম্বার রো থেকে হেডার নিচ্ছি
+        print(f"✅ Google Sheet Connected! Total rows found: {len(all_values)}", flush=True)
+        
         if len(all_values) < 4:
-            print("Not enough rows in sheet")
+            print("❌ Error: Sheet has less than 4 rows.", flush=True)
             return None, None
             
-        headers = all_values[2] # 0-indexed, তাই 3rd row = index 2
-        # হেডারের ফাঁকা জায়গা বা ডুপ্লিকেট থাকলে সেগুলো রিমুভ করছি
-        headers = [str(h).strip().lower() for h in headers]
-        
-        # ৪ নাম্বার রো থেকে ডেটা শুরু
+        # হেডার ৩ নাম্বার রো-তে (index 2)
+        headers = [str(h).strip().lower() for h in all_values[2]]
         data_rows = all_values[3:]
         
-        # প্যান্ডাস ডেটাফ্রেম তৈরি
         df = pd.DataFrame(data_rows, columns=headers)
-        
         return df, sheet
     except Exception as e:
-        print("Sheet read failed:", e)
+        print(f"❌ Google Sheet Connection Failed: {e}", flush=True)
         return None, None
 
 # ---------- মাইক্রোটিক হেল্পার ----------
 def get_mikrotik():
-    pool = routeros_api.RouterOsApiPool(
-        MIKROTIK_HOST, 
-        username=MIKROTIK_USER,
-        password=MIKROTIK_PASS, 
-        port=MIKROTIK_PORT,
-        plaintext_login=True
-    )
-    return pool, pool.get_api()
+    try:
+        print(f"⏳ Trying to connect to MikroTik {MIKROTIK_HOST}:{MIKROTIK_PORT}...", flush=True)
+        pool = routeros_api.RouterOsApiPool(
+            MIKROTIK_HOST, 
+            username=MIKROTIK_USER,
+            password=MIKROTIK_PASS, 
+            port=MIKROTIK_PORT,
+            plaintext_login=True
+        )
+        api = pool.get_api()
+        print("✅ MikroTik Connected Successfully!", flush=True)
+        return pool, api
+    except Exception as e:
+        print(f"❌ MikroTik Connection Failed: {e}", flush=True)
+        raise e
 
 def normalize(s):
     if s is None: return ""
@@ -178,7 +181,7 @@ def check_and_disable():
         ppp_active = api.get_resource('/ppp/active')
         all_secrets = ppp_secret.get()
     except Exception as e:
-        print("MikroTik connect failed:", e)
+        print("MikroTik connect failed:", e, flush=True)
         return [], 0, 0, []
 
     today = datetime.now().replace(hour=0, minute=0, second=0, microsecond=0)
@@ -324,7 +327,7 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             all_secrets = api.get_resource('/ppp/secret').get()
             pool.disconnect()
         except Exception as e:
-            await query.message.reply_text(f"❌ Error: {e}")
+            await query.message.reply_text(f"❌ MikroTik Connection Failed: {e}")
             return
         
         chunk = f"📋 **Sob PPP Secret** (Total: {len(all_secrets)})\n\n"
@@ -364,12 +367,23 @@ async def send_report(msg_obj, disabled_list, total_checked, free_skipped, not_m
     
     await msg_obj.reply_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
 
+async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    print(f"Received /start from {update.effective_chat.id}", flush=True)
+    await update.message.reply_text(
+        "👋 স্বাগতম! নিচের বাটনগুলো ব্যবহার করুন:",
+        reply_markup=get_main_menu()
+    )
+
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("👋 স্বাগতম! নিচের বাটনগুলো ব্যবহার করুন:", reply_markup=get_main_menu())
+    print(f"Received message: {update.message.text} from {update.effective_chat.id}", flush=True)
+    await update.message.reply_text(
+        "🤖 আপনি লিখেছেন: " + update.message.text + "\nমেইন মেনু ব্যবহার করুন:",
+        reply_markup=get_main_menu()
+    )
 
 # ---------- জবস (Scheduled Tasks) ----------
 async def daily_job(context: ContextTypes.DEFAULT_TYPE):
-    print(f"⏰ {datetime.now()} — Auto Check Start")
+    print(f"⏰ {datetime.now()} — Auto Check Start", flush=True)
     state = load_state()
     await asyncio.to_thread(fix_all_dates_in_sheet, state)
     disabled, total, free_skip, not_matched = await asyncio.to_thread(check_and_disable)
@@ -397,20 +411,17 @@ async def watch_job(context: ContextTypes.DEFAULT_TYPE):
 def main():
     app = Application.builder().token(TELEGRAM_TOKEN).build()
     
-    # কমান্ড এবং মেসেজ হ্যান্ডলার
+    app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CallbackQueryHandler(button_handler))
     app.add_handler(MessageHandler(filters.TEXT & ~filters.COMMAND, handle_message))
 
-    # রাত ১২টার জব এবং ২ মিনিট পর পর নোটিফিকেশন চেক
     app.job_queue.run_daily(daily_job, time=datetime.strptime(OFF_TIME, "%H:%M").time())
     app.job_queue.run_repeating(watch_job, interval=WATCH_INTERVAL, first=10)
 
-    print("🤖 Bot Started! Waiting for buttons...")
+    print("🤖 Bot Started! Waiting for buttons...", flush=True)
     
-    # Render এর জন্য ডামি ওয়েব সার্ভার চালু করা হচ্ছে (Thread এ)
     Thread(target=run_web, daemon=True).start()
     
-    # টেলিগ্রাম বট চালু
     app.run_polling()
 
 if __name__ == "__main__":
