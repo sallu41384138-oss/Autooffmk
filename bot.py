@@ -13,12 +13,17 @@ from telegram.ext import (
 )
 from threading import Thread
 from flask import Flask
+from waitress import serve
 
 load_dotenv()
 
 # ================= কনফিগারেশন (.env থেকে) =================
 SPREADSHEET_ID = os.getenv("SPREADSHEET_ID")
 GOOGLE_CREDENTIALS_JSON = os.getenv("GOOGLE_CREDENTIALS_JSON")
+
+# গুগল শিটের ট্যাবের নাম .env থেকে নিচ্ছে
+DATA_SHEET_NAME = os.getenv("DATA_SHEET_NAME", "am internet")
+STATE_SHEET_NAME = os.getenv("STATE_SHEET_NAME", "old info")
 
 MIKROTIK_HOST = os.getenv("MIKROTIK_HOST")
 MIKROTIK_PORT = int(os.getenv("MIKROTIK_PORT", 8728)) 
@@ -41,7 +46,8 @@ def health_check():
 
 def run_web():
     port = int(os.environ.get("PORT", 8080))
-    web_app.run(host='0.0.0.0', port=port)
+    print(f"Starting web server on port {port}")
+    serve(web_app, host='0.0.0.0', port=port)
 
 # ---------- মেইন মেনু বাটন ----------
 def get_main_menu():
@@ -57,15 +63,15 @@ def get_main_menu():
 def get_data_sheet():
     gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON))
     sh = gc.open_by_key(SPREADSHEET_ID)
-    return sh.worksheet("am internet")
+    return sh.worksheet(DATA_SHEET_NAME) # ✅ .env থেকে নাম নিচ্ছে
 
 def get_state_sheet():
     gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON))
     sh = gc.open_by_key(SPREADSHEET_ID)
     try:
-        return sh.worksheet("old info")
+        return sh.worksheet(STATE_SHEET_NAME) # ✅ .env থেকে নাম নিচ্ছে
     except gspread.WorksheetNotFound:
-        return sh.add_worksheet(title="old info", rows=1, cols=1)
+        return sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=1)
 
 def load_state():
     try:
@@ -84,10 +90,24 @@ def save_state(state):
 def load_excel():
     try:
         sheet = get_data_sheet()
-        # স্ক্রিনশট অনুযায়ী ৩ নাম্বার রো-তে হেডার (ip, name, mob, date)
-        data = sheet.get_all_records(head=3) 
-        df = pd.DataFrame(data)
-        df.columns = [str(c).strip().lower() for c in df.columns]
+        # get_all_values() দিয়ে সব ডেটা নিচ্ছি (হেডার এরর এড়াতে)
+        all_values = sheet.get_all_values()
+        
+        # যেহেতু হেডার ৩ নাম্বার রো-তে (ইনডেক্স ২), তাই ৩ নাম্বার রো থেকে হেডার নিচ্ছি
+        if len(all_values) < 4:
+            print("Not enough rows in sheet")
+            return None, None
+            
+        headers = all_values[2] # 0-indexed, তাই 3rd row = index 2
+        # হেডারের ফাঁকা জায়গা বা ডুপ্লিকেট থাকলে সেগুলো রিমুভ করছি
+        headers = [str(h).strip().lower() for h in headers]
+        
+        # ৪ নাম্বার রো থেকে ডেটা শুরু
+        data_rows = all_values[3:]
+        
+        # প্যান্ডাস ডেটাফ্রেম তৈরি
+        df = pd.DataFrame(data_rows, columns=headers)
+        
         return df, sheet
     except Exception as e:
         print("Sheet read failed:", e)
@@ -247,7 +267,10 @@ def fix_all_dates_in_sheet(state):
     df, sheet = load_excel()
     if df is None or 'date' not in df.columns: return 0, [], []
 
-    headers = sheet.row_values(3)
+    all_values = sheet.get_all_values()
+    if len(all_values) < 4: return 0, [], []
+    
+    headers = [str(h).strip().lower() for h in all_values[2]]
     try:
         addr_col_idx = headers.index('date') + 1
     except ValueError:
@@ -257,8 +280,7 @@ def fix_all_dates_in_sheet(state):
     old_warned = state.get("warned_dates", {})
     new_warned = {}
 
-    all_rows = sheet.get_all_values()
-    for i, row in enumerate(all_rows[3:], start=4):
+    for i, row in enumerate(all_values[3:], start=4):
         if len(row) < addr_col_idx: continue
         old_date = row[addr_col_idx - 1]
         if not old_date or str(old_date).strip() == "": continue
@@ -385,7 +407,7 @@ def main():
 
     print("🤖 Bot Started! Waiting for buttons...")
     
-    # Render এর জন্য ডামি ওয়েব সার্ভার চালু করা হচ্ছে
+    # Render এর জন্য ডামি ওয়েব সার্ভার চালু করা হচ্ছে (Thread এ)
     Thread(target=run_web, daemon=True).start()
     
     # টেলিগ্রাম বট চালু
