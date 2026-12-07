@@ -61,6 +61,8 @@ def get_main_menu():
          InlineKeyboardButton("⚠️ মেয়াদ শেষের তালিকা", callback_data="menu_expiry")],
         [InlineKeyboardButton("🔴 বন্ধ থাকা আইপি", callback_data="menu_offline"),
          InlineKeyboardButton("🔧 তারিখ ঠিক করুন", callback_data="menu_fixdates")],
+        # ✅ নতুন পারমিশন টেস্ট বাটন
+        [InlineKeyboardButton("🧪 পারমিশন টেস্ট করুন", callback_data="menu_test_write")],
         [InlineKeyboardButton("📊 বটের অবস্থা", callback_data="menu_status")]
     ]
     return InlineKeyboardMarkup(keyboard)
@@ -86,16 +88,17 @@ def load_state():
         if val: 
             parsed = json.loads(val)
             if isinstance(parsed, dict): return parsed
-    except: pass
+    except Exception as e: 
+        print("State read error:", e)
     return {"lines": {}, "mikrotik_secrets": {}, "warned_dates": {}, "expiry_warned": {}}
 
 def save_state(state):
     try:
         ws = get_state_sheet()
         ws.update('A1', json.dumps(state, ensure_ascii=False, default=str))
-        return None # সফল হলে None রিটার্ন করবে
+        return None
     except Exception as e: 
-        return str(e) # এরর হলে এরর মেসেজ রিটার্ন করবে
+        return str(e)
 
 def load_excel():
     try:
@@ -248,7 +251,6 @@ def fix_all_dates_in_sheet(state):
                     sheet.update_cell(i, addr_col_idx, new_date)
                     fixed_records.append({"row": i, "ip": ip_val, "old": old_date, "new": new_date})
                 except Exception as e: 
-                    # ✅ এখানে Write Error ধরা হচ্ছে
                     write_errors.append({"row": i, "ip": ip_val, "error": str(e)})
         else:
             if str(old_date).lower() != 'free':
@@ -261,7 +263,7 @@ def fix_all_dates_in_sheet(state):
     
     err_msg = None
     if write_errors:
-        err_msg = f"{len(write_errors)} টি সারিতে তারিখ লেখা সম্ভব হয়নি (সম্ভবত শিট লক বা পারমিশন নেই)।"
+        err_msg = f"{len(write_errors)} টি সারিতে তারিখ লেখা সম্ভব হয়নি। ১ম এরর: {write_errors[0]['error']}"
 
     return len(fixed_records), fixed_records, missing_date_records, warn_records, err_msg
 
@@ -309,21 +311,36 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 state["lines"] = new_lines
                 state["mikrotik_secrets"] = new_secrets
                 
-                # ✅ state সেভ করার সময় Write Error চেক করা হচ্ছে
                 state_err = save_state(state)
                 
-                msg = f"✅ সফলভাবে ডেটা সিঙ্ক সম্পন্ন হয়েছে!\n📊 'old info' তে মোট {len(new_lines)} টি আইপি সেভ করা হয়েছে।"
+                msg = f"✅ ডেটা সিঙ্ক হয়েছে!\n📊 'am internet' থেকে {len(new_lines)} টি আইপি রিড করা হয়েছে।\n"
                 
                 if state_err:
-                    msg = f"⚠️ **ডেটা সিঙ্ক হয়েছে, কিন্তু 'old info' তে সেভ করা যায়নি!**\n\n❌ **এরর:** {state_err}\n(সম্ভবত সার্ভিস অ্যাকাউন্টের Editor পারমিশন নেই)"
-                elif mik_err:
-                    msg += f"\n\n⚠️ **মাইক্রোটিক এরর:**\n{mik_err}"
+                    msg = f"⚠️ **ডেটা রিড হয়েছে, কিন্তু 'old info' তে সেভ করা যায়নি!**\n\n❌ **এরর:** {state_err}\n(সম্ভবত সার্ভিস অ্যাকাউন্টের Editor পারমিশন নেই বা শিট লক করা)"
+                else:
+                    msg += "💾 'old info' তে সফলভাবে সেভ করা হয়েছে।"
+                    if mik_err:
+                        msg += f"\n\n⚠️ **তবে মাইক্রোটিক কানেক্ট হয়নি:**\n{mik_err}"
                 
                 await query.message.reply_text(msg, parse_mode="Markdown")
             else:
                 await query.message.reply_text("❌ শিট থেকে ডেটা রিড করা যায়নি।")
         except Exception as e:
             await query.message.reply_text(f"❌ **সিঙ্ক এরর:**\n{e}", parse_mode="Markdown")
+
+    # ✅ পারমিশন টেস্ট হ্যান্ডলার
+    elif data == "menu_test_write":
+        await query.message.reply_text("⏳ রাইট পারমিশন টেস্ট করা হচ্ছে...")
+        try:
+            def test_write():
+                ws = get_state_sheet()
+                ws.update('B1', f"Test Write Success - {datetime.now(TZ).strftime('%Y-%m-%d %H:%M:%S')}")
+                return True
+            
+            await asyncio.to_thread(test_write)
+            await query.message.reply_text("✅ **সফল!** বট সফলভাবে 'old info' ট্যাবে ডেটা লিখতে পেরেছে। আপনার পারমিশন ঠিক আছে।")
+        except Exception as e:
+            await query.message.reply_text(f"❌ **রাইট পারমিশন ব্যর্থ:**\n{e}\n\nঅনুগ্রহ করে গুগল শিটে সার্ভিস অ্যাকাউন্টের ইমেইলটি Editor হিসেবে অ্যাড করুন।")
 
     elif data == "show_all_pass":
         try:
@@ -505,7 +522,6 @@ async def watch_job(context: ContextTypes.DEFAULT_TYPE):
     df, _, _, err = await asyncio.to_thread(load_excel)
     if err: 
         print(f"❌ [Watch Job] Excel Error: {err}", flush=True)
-        # ওয়াচ জবে এরর হলে টেলিগ্রামে স্প্যাম এড়াতে আমরা লগে রাখছি, বাটনে ক্লিক করলে টেলিগ্রামে দেখাবে
         return
         
     new_lines = {str(row.get('ip', '')).strip(): {"name": str(row.get('name', '')).strip()} for _, row in df.iterrows() if str(row.get('ip', '')).strip()}
@@ -593,4 +609,4 @@ def main():
     app.run_polling()
 
 if __name__ == "__main__":
-    main(
+    main()
