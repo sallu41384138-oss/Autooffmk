@@ -51,10 +51,10 @@ def run_web():
 # ---------- মেইন মেনু বাটন ----------
 def get_main_menu():
     keyboard = [
-        [InlineKeyboardButton("🔄 Check Now (Manual)", callback_data="menu_check")],
-        [InlineKeyboardButton("📋 All IP & Pass", callback_data="show_all_pass")],
-        [InlineKeyboardButton("🔧 Fix Dates", callback_data="menu_fixdates")],
-        [InlineKeyboardButton("📊 Bot Status", callback_data="menu_status")]
+        [InlineKeyboardButton("🔄 ম্যানুয়াল চেক করুন", callback_data="menu_check")],
+        [InlineKeyboardButton("📋 সকল আইপি ও পাসওয়ার্ড", callback_data="show_all_pass")],
+        [InlineKeyboardButton("🔧 তারিখ ঠিক করুন", callback_data="menu_fixdates")],
+        [InlineKeyboardButton("📊 বটের অবস্থা", callback_data="menu_status")]
     ]
     return InlineKeyboardMarkup(keyboard)
 
@@ -99,7 +99,6 @@ def load_excel():
         headers = [str(h).strip().lower() for h in all_values[2]]
         data_rows = all_values[3:]
         
-        # মোট আইপি কাউন্ট করা (যেখানে ip কলামে কিছু লেখা আছে)
         ip_idx = headers.index('ip') if 'ip' in headers else 0
         total_ips = sum(1 for row in data_rows if len(row) > ip_idx and str(row[ip_idx]).strip() != "")
         
@@ -143,13 +142,13 @@ def enable_line(ip_val):
         secrets = find_secret(ppp_secret.get(), ip_val)
         if not secrets:
             pool.disconnect()
-            return False, f"❌ MikroTik e `{ip_val}` name e kichu nei"
+            return False, f"❌ মাইক্রোটিকে `{ip_val}` নামে কোনো আইপি পাওয়া যায়নি।"
         for s in secrets:
             ppp_secret.set(id=s['id'], disabled='no')
         pool.disconnect()
-        return True, f"🟢 On hoyeche: `{ip_val}`"
+        return True, f"🟢 সফলভাবে চালু করা হয়েছে: `{ip_val}`"
     except Exception as e:
-        return False, f"❌ Connection Error: {e}"
+        return False, f"❌ সংযোগে সমস্যা: {e}"
 
 # ---------- ডেট লজিক ----------
 def parse_date_from_string(text):
@@ -216,6 +215,16 @@ def check_and_disable():
     pool.disconnect()
     return disabled, total_ips, free_skip, not_matched
 
+# ---------- পরিবর্তন ডিটেকশন (Notification) ----------
+def read_mikrotik_secrets():
+    try:
+        pool, api = get_mikrotik()
+        ppp = api.get_resource('/ppp/secret')
+        result = {str(s.get('name', '')).strip(): {"password": str(s.get('password', '')).strip()} for s in ppp.get()}
+        pool.disconnect()
+        return result
+    except: return None
+
 # ---------- ডেট ফিক্সিং ----------
 def fix_all_dates_in_sheet(state):
     df, sheet, total_ips = load_excel()
@@ -241,11 +250,10 @@ def fix_all_dates_in_sheet(state):
         ip_val = row[ip_col_idx - 1]
         old_date = row[addr_col_idx - 1]
 
-        if not ip_val: continue # আইপি না থাকলে স্কিপ
+        if not ip_val: continue 
 
-        # যদি তারিখ ঘর ফাঁকা থাকে
         if not old_date or str(old_date).strip() == "":
-            missing_date_records.append({"row": i, "ip": ip_val, "reason": "তারিখ নেই (Empty)"})
+            missing_date_records.append({"row": i, "ip": ip_val, "reason": "তারিখ নেই"})
             continue
 
         parsed = parse_date_from_string(old_date)
@@ -270,7 +278,7 @@ def fix_all_dates_in_sheet(state):
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
     data = query.data
-    await query.answer("Processing...")
+    await query.answer("প্রসেস করা হচ্ছে...")
 
     if data.startswith("on|"):
         ip_val = data.split("|")[1]
@@ -287,10 +295,10 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             all_secrets = api.get_resource('/ppp/secret').get()
             pool.disconnect()
         except Exception as e:
-            await query.message.reply_text(f"❌ MikroTik Connection Failed: {e}")
+            await query.message.reply_text(f"❌ মাইক্রোটিক সংযোগ ব্যর্থ: {e}")
             return
         
-        chunk = f"📋 **Sob PPP Secret** (Total: {len(all_secrets)})\n\n"
+        chunk = f"📋 **সকল পিপিপি সিক্রেট** (মোট: {len(all_secrets)} টি)\n\n"
         for s in all_secrets:
             line = f"• `{s.get('name')}` ➡️ `{s.get('password')}`\n"
             if len(chunk) + len(line) > 3800:
@@ -304,64 +312,66 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         cnt, fixed, missing, warn = await asyncio.to_thread(fix_all_dates_in_sheet, state)
         save_state(state)
         
-        # রিপোর্ট তৈরি
-        msg = f"🔧 **Fix Dates Report**\n"
-        msg += f"📊 **Sheet e mot IP ache:** {cnt + len(missing) + len(warn)} টি\n\n" # আনুমানিক হিসাব
+        msg = f"🔧 **তারিখ সংশোধন রিপোর্ট**\n"
+        msg += f"📊 **শিটে মোট আইপি:** {cnt + len(missing) + len(warn)} টি\n\n" 
         
         if cnt > 0:
-            msg += f"✅ **Fixed ({cnt}):**\n"
+            msg += f"✅ **সংশোধিত ({cnt}):**\n"
             for r in fixed[:5]:
                 msg += f"• `{r['ip']}`: {r['old']} ➡️ {r['new']}\n"
-            if cnt > 5: msg += f"...aro {cnt-5} ti\n"
+            if cnt > 5: msg += f"...আরও {cnt-5} টি\n"
             msg += "\n"
 
         if missing:
-            msg += f"⚠️ **Date nei ({len(missing)}):**\n"
+            msg += f"⚠️ **তারিখ নেই ({len(missing)}):**\n"
             for r in missing[:10]:
-                msg += f"• `{r['ip']}` (Row {r['row']})\n"
-            if len(missing) > 10: msg += f"...aro {len(missing)-10} ti\n"
+                msg += f"• `{r['ip']}` (সারি {r['row']})\n"
+            if len(missing) > 10: msg += f"...আরও {len(missing)-10} টি\n"
             msg += "\n"
 
         if warn:
-            msg += f"❌ **Invalid Date ({len(warn)}):**\n"
+            msg += f"❌ **ভুল তারিখ ({len(warn)}):**\n"
             for r in warn[:10]:
                 msg += f"• `{r['ip']}`: {r['old']}\n"
-            if len(warn) > 10: msg += f"...aro {len(warn)-10} ti\n"
+            if len(warn) > 10: msg += f"...আরও {len(warn)-10} টি\n"
 
         if cnt == 0 and not missing and not warn:
-            msg += "✅ Sob date thik ache!"
+            msg += "✅ সব তারিখ সঠিক আছে!"
 
         await query.message.reply_text(msg, parse_mode="Markdown")
 
     elif data == "menu_status":
         _, _, total_ips = await asyncio.to_thread(load_excel)
-        await query.message.reply_text(f"🤖 **Bot Status**\n🟢 Running\n📊 Total IPs in Sheet: `{total_ips}`\n⏰ Off Time: `{OFF_TIME}`", parse_mode="Markdown")
+        await query.message.reply_text(f"🤖 **বটের অবস্থা**\n🟢 চলমান\n📊 শিটে মোট আইপি: `{total_ips}` টি\n⏰ বন্ধ হওয়ার সময়: `{OFF_TIME}`", parse_mode="Markdown")
 
 async def send_report(msg_obj, disabled_list, total_checked, free_skipped, not_matched):
-    text = f"🌙 **Report** | 📅 {datetime.now().strftime('%d-%m-%Y')}\n\n"
-    text += f"🔍 **Sheet e mot IP:** {total_checked} টি\n"
-    text += f"🆓 Free: {free_skipped} | 🔴 Off: {len(disabled_list)}\n\n"
+    text = f"🌙 **দৈনিক রিপোর্ট** | 📅 {datetime.now().strftime('%d-%m-%Y')}\n\n"
+    text += f"🔍 **শিটে মোট আইপি:** {total_checked} টি\n"
+    text += f"🆓 ফ্রি লাইন: {free_skipped} | 🔴 বন্ধ করা হয়েছে: {len(disabled_list)}\n\n"
+    
     if disabled_list:
-        text += "**🔴 Bondho Kora Hoyeche:**\n"
+        text += "**🔴 বন্ধ করা হয়েছে:**\n"
         for item in disabled_list:
             text += f"• `{item['ip']}` | {item['name']} | 📅 {item['date']}\n"
+            
     if not_matched:
-        text += "\n**⚠️ Excel e ache, MikroTik e nei:**\n"
+        text += "\n**⚠️ এক্সেলে আছে, কিন্তু মাইক্রোটিকে নেই:**\n"
         for item in not_matched:
             text += f"• `{item['ip']}` | {item['name']}\n"
+            
     if not disabled_list and not not_matched:
-        text += "✅ Aj kichu off hoyni."
+        text += "✅ আজ কোনো নতুন আইপি বন্ধ হয়নি।"
     
-    kb = [[InlineKeyboardButton(f"🟢 On {item['ip']}", callback_data=f"on|{item['ip']}")] for item in disabled_list[:8]]
-    kb.append([InlineKeyboardButton("🔙 Main Menu", callback_data="menu_status")])
+    kb = [[InlineKeyboardButton(f"🟢 চালু করুন {item['ip']}", callback_data=f"on|{item['ip']}")] for item in disabled_list[:8]]
+    kb.append([InlineKeyboardButton("🔙 মেইন মেনু", callback_data="menu_status")])
     
     await msg_obj.reply_text(text, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
 
 async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("👋 স্বাগতম! নিচের বাটনগুলো ব্যবহার করুন:", reply_markup=get_main_menu())
+    await update.message.reply_text("👋 স্বাগতম! নিচের বাটনগুলো ব্যবহার করে আপনার প্রয়োজনীয় কাজ সম্পন্ন করুন:", reply_markup=get_main_menu())
 
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
-    await update.message.reply_text("🤖 মেইন মেনু ব্যবহার করুন:", reply_markup=get_main_menu())
+    await update.message.reply_text("🤖 অনুগ্রহ করে নিচের মেইন মেনু ব্যবহার করুন:", reply_markup=get_main_menu())
 
 # ---------- জবস (Scheduled Tasks) ----------
 async def daily_job(context: ContextTypes.DEFAULT_TYPE):
@@ -377,18 +387,61 @@ async def daily_job(context: ContextTypes.DEFAULT_TYPE):
     save_state(state)
 
 async def watch_job(context: ContextTypes.DEFAULT_TYPE):
+    print("⏳ [Watch Job] Checking for updates...", flush=True)
     state = load_state()
-    df, _, _ = await asyncio.to_thread(load_excel)
-    if df is None: return
-    new_lines = {str(row.get('ip', '')).strip(): {"name": str(row.get('name', '')).strip()} for _, row in df.iterrows() if str(row.get('ip', '')).strip()}
-    new_secrets = await asyncio.to_thread(read_mikrotik_secrets)
     
-    if new_secrets is not None:
-        changes = detect_changes(state, new_lines, new_secrets)
-        if any(len(changes[k]) > 0 for k in changes): 
-            await send_change_notifications(changes)
-        state["lines"], state["mikrotik_secrets"] = new_lines, new_secrets
-        save_state(state)
+    df, _, _ = await asyncio.to_thread(load_excel)
+    
+    if df is None: 
+        print("❌ [Watch Job] Failed to read Excel.", flush=True)
+        return
+        
+    new_lines = {
+        str(row.get('ip', '')).strip(): {"name": str(row.get('name', '')).strip()} 
+        for _, row in df.iterrows() if str(row.get('ip', '')).strip()
+    }
+    
+    if not new_lines:
+        return
+
+    new_secrets = await asyncio.to_thread(read_mikrotik_secrets)
+    if new_secrets is None:
+        new_secrets = state.get("mikrotik_secrets", {})
+
+    old_lines = state.get("lines", {})
+    added = [{"ip": k, **v} for k, v in new_lines.items() if k not in old_lines]
+    
+    if not old_lines:
+        print("🔄 First time sync. Saving all entries...", flush=True)
+    elif added:
+        print(f"✅ Found {len(added)} new entries!", flush=True)
+        bot = Bot(token=TELEGRAM_TOKEN)
+        t = "🆕 **নতুন এন্ট্রি (এক্সেল)**\n\n" + "\n".join(f"• আইপি: `{a['ip']}` | নাম: {a['name']}" for a in added[:20]) 
+        await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=t, parse_mode="Markdown")
+
+    old_secrets = state.get("mikrotik_secrets", {})
+    pass_changed = [
+        {"name": n, "old": old_secrets[n]["password"], "new": s["password"]}
+        for n, s in new_secrets.items()
+        if n in old_secrets and old_secrets[n].get("password") != s.get("password")
+    ]
+    if pass_changed:
+        print(f"✅ Found {len(pass_changed)} password changes!", flush=True)
+        bot = Bot(token=TELEGRAM_TOKEN)
+        t = "🔑 **পাসওয়ার্ড পরিবর্তন (মাইক্রোটিক)**\n\n" + "\n".join(f"• `{p['name']}`\n  পুরোনো: `{p['old']}`\n  নতুন: `{p['new']}`" for p in pass_changed)
+        await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=t, parse_mode="Markdown")
+
+    mt_added = [n for n in new_secrets if n not in old_secrets]
+    if mt_added:
+        print(f"✅ Found {len(mt_added)} new PPP secrets!", flush=True)
+        bot = Bot(token=TELEGRAM_TOKEN)
+        t = "➕ **নতুন পিপিপি সিক্রেট তৈরি হয়েছে**\n\n" + "\n".join(f"• `{n}` ➡️ পাসওয়ার্ড: `{new_secrets[n]['password']}`" for n in mt_added)
+        await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=t, parse_mode="Markdown")
+
+    state["lines"] = new_lines
+    state["mikrotik_secrets"] = new_secrets
+    await asyncio.to_thread(save_state, state)
+    print("💾 [Watch Job] State updated.", flush=True)
 
 # ---------- মেইন ফাংশন ----------
 def main():
