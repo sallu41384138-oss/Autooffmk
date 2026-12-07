@@ -7,3 +7,5 @@ gspread>=6.0.0
 google-auth>=2.0.0
 Flask==3.0.3
 waitress==3.0.0
+pytz
+dateutil
