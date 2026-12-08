@@ -81,8 +81,29 @@ def get_state_sheet():
     except gspread.WorksheetNotFound:
         return sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=4)
 
+# ✅ লোকাল ফাইলে ডেটা সেভ (বারবার নোটিফিকেশন বন্ধ করতে)
+def save_local_state(state):
+    try:
+        with open('config.json', 'w', encoding='utf-8') as f:
+            json.dump(state, f, ensure_ascii=False)
+    except Exception as e:
+        print("Local save error:", e)
+
+def load_local_state():
+    try:
+        if os.path.exists('config.json'):
+            with open('config.json', 'r', encoding='utf-8') as f:
+                return json.load(f)
+    except Exception as e:
+        print("Local read error:", e)
+    return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
+
 def save_state(state):
     try:
+        # ১. লোকাল ফাইলে সেভ করা
+        save_local_state(state)
+        
+        # ২. গুগল শিটে সেভ করা
         gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON))
         sh = gc.open_by_key(SPREADSHEET_ID)
         
@@ -110,37 +131,9 @@ def save_state(state):
         return str(e)
 
 def load_state():
-    try:
-        gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON))
-        sh = gc.open_by_key(SPREADSHEET_ID)
-        ws = sh.worksheet(STATE_SHEET_NAME)
-        
-        all_rows = ws.get_all_values()
-        if len(all_rows) <= 1: 
-            return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
-        
-        state = {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
-        
-        for row in all_rows[1:]:
-            if len(row) >= 3:
-                row_type = row[0]
-                ip_val = row[1]
-                name = row[2]
-                extra_data = row[3] if len(row) > 3 else ""
-                
-                if row_type == "L":
-                    state["lines"][ip_val] = {"name": name}
-                elif row_type == "S":
-                    state["mikrotik_secrets"][ip_val] = {"password": extra_data}
-                elif row_type == "E":
-                    state["expiry_warned"][ip_val] = (extra_data.lower() == "true")
-                    
-        return state
-    except Exception as e: 
-        print("State read error:", e)
-    return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
+    # লোকাল ফাইল থেকে স্টেট লোড করা
+    return load_local_state()
 
-# ✅ মোবাইল নম্বরের সামনে 0 যোগ করা লজিকসহ ডেটা রিড
 def load_excel():
     try:
         sheet = get_data_sheet()
@@ -157,11 +150,10 @@ def load_excel():
         ip_idx = headers.index('ip')
         mob_idx = headers.index('mob') if 'mob' in headers else -1
         
-        # ✅ মোবাইল নম্বরের সামনে ০ যোগ করা
         for row in data_rows:
             if mob_idx != -1 and len(row) > mob_idx:
                 mob = str(row[mob_idx]).strip()
-                if mob and not mob.startswith('0') and len(mob) > 5: # চেক করা হলো এটি আসলেই নম্বর কিনা
+                if mob and not mob.startswith('0') and len(mob) > 5:
                     row[mob_idx] = f"0{mob}"
 
         total_ips = sum(1 for row in data_rows if len(row) > ip_idx and str(row[ip_idx]).strip() != "")
@@ -372,9 +364,9 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 msg = f"✅ ডেটা সিঙ্ক হয়েছে!\n📊 'am internet' থেকে {len(new_lines)} টি আইপি রিড করা হয়েছে।\n"
                 
                 if state_err:
-                    msg = f"⚠️ **ডেটা রিড হয়েছে, কিন্তু 'old info' তে সেভ করা যায়নি!**\n\n❌ **এরর:** {state_err}"
+                    msg = f"⚠️ **ডেটা রিড হয়েছে, কিন্তু সেভ করা যায়নি!**\n\n❌ **এরর:** {state_err}"
                 else:
-                    msg += "💾 'old info' তে সফলভাবে সেভ করা হয়েছে।"
+                    msg += "💾 সফলভাবে সেভ করা হয়েছে।"
                     if mik_err:
                         msg += f"\n\n⚠️ **তবে মাইক্রোটিক কানেক্ট হয়নি:**\n{mik_err}"
                 
@@ -384,9 +376,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             await query.message.reply_text(f"❌ **সিঙ্ক এরর:**\n{e}", parse_mode="Markdown")
 
+    # ✅ মেয়াদ শেষের তালিকা (ইউজার ইনপুট)
     elif data == "menu_expiry":
         await query.message.reply_text("📅 **অনুগ্রহ করে দিন এবং মাস লিখুন (যেমন: 11.08, 08/12, 8-12)**")
-        context.user_data['waiting_for_expiry_date'] = True
+        # মেসেজ হ্যান্ডলারের জন্য গ্লোবাল ভেরিয়েবল সেট করা
+        context.bot_data['waiting_for_expiry'] = True
 
     elif data == "menu_today_expiry":
         df, _, _, err = await asyncio.to_thread(load_excel)
@@ -554,9 +548,9 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     
-    # ✅ ইউজার ইনপুট চেক (মেয়াদ শেষের তারিখ)
-    if context.user_data.get('waiting_for_expiry_date'):
-        context.user_data['waiting_for_expiry_date'] = False
+    # ✅ গ্লোবাল ডাটা থেকে ইউজার ইনপুট চেক
+    if context.bot_data.get('waiting_for_expiry'):
+        context.bot_data['waiting_for_expiry'] = False
         
         try:
             clean_text = re.sub(r'[.\-=/ ]+', '-', text)
@@ -658,7 +652,7 @@ async def watch_job(context: ContextTypes.DEFAULT_TYPE):
     deleted = [{"ip": k, **v} for k, v in old_lines.items() if k not in new_lines]
 
     if not old_lines:
-        print("🔄 First time sync. Saving all entries to 'old info'...", flush=True)
+        print("🔄 First time sync. Saving all entries...", flush=True)
     elif added:
         print(f"✅ Found {len(added)} new entries!", flush=True)
         bot = Bot(token=TELEGRAM_TOKEN)
