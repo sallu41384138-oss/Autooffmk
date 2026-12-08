@@ -5,19 +5,6 @@ import copy
 import asyncio
 import gspread
 import pandas as pd
-from datetime import datetime
-from dateutil.relativedelta import relativedelta
-from dateutil import parser as date_parser
-import pytz
-from dotenv import load_dotenv
-import routeros_api
-import os
-import json
-import re
-import copy
-import asyncio
-import gspread
-import pandas as pd
 from datetime import datetime, timedelta
 from dateutil.relativedelta import relativedelta
 from dateutil import parser as date_parser
@@ -27,7 +14,7 @@ import routeros_api
 from telegram import Bot, InlineKeyboardButton, InlineKeyboardMarkup, Update
 from telegram.error import BadRequest
 from telegram.ext import (
-    Application, CallbackQueryHandler, MessageHandler, CommandHandler, filters, ContextTypes
+    Defaults, Application, CallbackQueryHandler, MessageHandler, CommandHandler, filters, ContextTypes
 )
 from threading import Thread
 from flask import Flask
@@ -516,6 +503,46 @@ def resolve_target_date(day, month, year, today):
             pass
     return datetime(year, month, day)   # ভুল তারিখ হলে ValueError
 
+def scan_expiry(match):
+    """শিটের ১ নম্বর সারি থেকে শেষ সারি পর্যন্ত সব সারি খোঁজে। (তারিখ + ১ মাস) match(expiry) এ মিললে দেখায়।"""
+    df, _, _, err = load_excel()
+    if err:
+        return None, None, err
+    rows = LAST_RAW
+    headers = [str(h).strip().lower() for h in rows[2]]
+
+    def hidx(n, default=-1):
+        return headers.index(n) if n in headers else default
+
+    d_i = hidx('date', 3)          # 'date' হেডার না পেলে D কলাম
+    ip_i, n_i, m_i = hidx('ip'), hidx('name'), hidx('mob')
+
+    def cell(r, i):
+        return str(r[i]).strip() if 0 <= i < len(r) else ""
+
+    hits, parsed = [], 0
+    for rn, r in enumerate(rows, start=1):
+        ed = parse_date_from_string(cell(r, d_i))
+        if not ed:
+            continue
+        parsed += 1
+        expiry = ed + relativedelta(months=1)
+        if match(expiry):
+            hits.append({
+                "row": rn, "ip": clean_key(cell(r, ip_i)), "name": cell(r, n_i),
+                "mob": fix_mobile(cell(r, m_i)), "ed": ed
+            })
+    col = re.sub(r'\d', '', gspread.utils.rowcol_to_a1(1, d_i + 1))
+    note = f"🔎 স্ক্যান: সারি ১ থেকে {len(rows)}, তারিখের কলাম {col}, তারিখ পড়া গেছে {parsed} টি"
+    return hits, note, None
+
+def format_hits(hits):
+    lines, pairs = [], []
+    for h in hits:
+        lines.append(f"• `{h['ip'] or '-'}` | {esc(h['name'])} | 📞 {fmt_phone(h['mob'])} | মূল তারিখ: {h['ed'].strftime('%d-%m-%Y')} | সারি {h['row']}")
+        pairs.append((h['name'], h['mob']))
+    return lines, pairs
+
 # ---------- বাটন হ্যান্ডলার ----------
 async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -603,41 +630,21 @@ async def _handle_button(query, data, context):
 
     # ✅ আজকের মেয়াদ শেষ (শুধু ১ মাসের হিসাব: মূল তারিখ + ১ মাস == আজ)
     elif data == "menu_today_expiry":
-        df, _, _, err = await asyncio.to_thread(load_excel)
+        today = datetime.now(TZ).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
+        hits, note, err = await asyncio.to_thread(
+            scan_expiry, lambda e: e.day == today.day and e.month == today.month
+        )
         if err:
             await safe_reply(query.message, f"❌ শিট এরর:\n{err}")
             return
-        if df is None:
-            await query.message.reply_text("❌ ডেটা রিড করা যায়নি।")
-            return
 
-        today = datetime.now(TZ).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
-        expired_today = []
-        pairs = []
-
-        for _, row in df.iterrows():
-            ip_val = str(row.get('ip', '')).strip()
-            name = str(row.get('name', '')).strip()
-            mob = str(row.get('mob', '')).strip()
-            date_str = str(row.get('date', '')).strip()
-            if not ip_val:
-                continue
-
-            ed = parse_date_from_string(date_str)
-            if not ed:
-                continue
-
-            expiry_date = ed + relativedelta(months=1)
-            if expiry_date.day == today.day and expiry_date.month == today.month:
-                expired_today.append(
-                    f"• `{ip_val}` | {esc(name)} | 📞 {fmt_phone(mob)} | মূল তারিখ: {ed.strftime('%d-%m-%Y')}"
-                )
-                pairs.append((name, mob))
-
-        if expired_today:
-            msg = "⚠️ **আজকের মেয়াদ শেষ (১ মাস পূর্ণ):**\n\n" + "\n".join(expired_today)
+        if hits:
+            lines, pairs = format_hits(hits)
+            msg = f"⚠️ **আজকের মেয়াদ শেষ (১ মাস পূর্ণ) — {len(hits)} টি:**\n\n" + "\n".join(lines)
         else:
+            pairs = []
             msg = f"✅ আজ ({today.strftime('%d-%m-%Y')}) কোনো আইপির মেয়াদ শেষ হয়নি।"
+        msg += f"\n\n{note}"
 
         kb = contact_buttons(pairs) + [back_row()]
         await send_long(query.message, msg, kb)
@@ -777,36 +784,21 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             if not (1 <= day <= 31 and 1 <= month <= 12):
                 raise ValueError("Invalid date")
 
-            df, _, _, err = await asyncio.to_thread(load_excel)
-            if err or df is None:
-                await update.message.reply_text("❌ ডেটা রিড করা সম্ভব হয়নি।")
+            hits, note, err = await asyncio.to_thread(
+                scan_expiry, lambda e: e.day == day and e.month == month
+            )
+            if err:
+                await safe_reply(update.message, f"❌ শিট এরর:\n{err}")
                 return
 
-            expiring = []
-            pairs = []
-
-            for _, row in df.iterrows():
-                ip_val = str(row.get('ip', '')).strip()
-                name = str(row.get('name', '')).strip()
-                mob = str(row.get('mob', '')).strip()
-                date_str = str(row.get('date', '')).strip()
-                if not ip_val: continue
-
-                ed = parse_date_from_string(date_str)
-                if not ed: continue
-
-                expiry_date = ed + relativedelta(months=1)
-
-                # ✅ দিন ও মাস মিললেই দেখাবে (বছর যা-ই হোক)
-                if expiry_date.day == day and expiry_date.month == month:
-                    expiring.append(f"• `{ip_val}` | {esc(name)} | 📞 {fmt_phone(mob)} | মূল তারিখ: {ed.strftime('%d-%m-%Y')}")
-                    pairs.append((name, mob))
-
             tdate = f"{day:02d}-{month:02d}"
-            if expiring:
-                msg = f"📅 **{tdate} তারিখে (যেকোনো বছর) মেয়াদ শেষ হবে ({len(expiring)} টি):**\n\n" + "\n".join(expiring)
+            if hits:
+                lines, pairs = format_hits(hits)
+                msg = f"📅 **{tdate} তারিখে (যেকোনো বছর) মেয়াদ শেষ হবে ({len(hits)} টি):**\n\n" + "\n".join(lines)
             else:
+                pairs = []
                 msg = f"✅ {tdate} তারিখে কোনো আইপির মেয়াদ শেষ হবে না।"
+            msg += f"\n\n{note}"
 
             kb = contact_buttons(pairs) + [back_row()]
             await send_long(update.message, msg, kb)
@@ -939,7 +931,7 @@ async def watch_job(context: ContextTypes.DEFAULT_TYPE):
 
 # ---------- মেইন ----------
 def main():
-    app = Application.builder().token(TELEGRAM_TOKEN).build()
+    app = Application.builder().token(TELEGRAM_TOKEN).defaults(Defaults(tzinfo=TZ)).build()
 
     app.add_handler(CommandHandler("start", cmd_start))
     app.add_handler(CallbackQueryHandler(button_handler))
