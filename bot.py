@@ -81,21 +81,18 @@ def get_state_sheet():
     except gspread.WorksheetNotFound:
         return sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=4)
 
-# ✅ লোকাল ফাইলে ডেটা সেভ
 def save_local_state(state):
     try:
         with open('config.json', 'w', encoding='utf-8') as f:
             json.dump(state, f, ensure_ascii=False)
-    except Exception as e:
-        print("Local save error:", e)
+    except Exception as e: pass
 
 def load_local_state():
     try:
         if os.path.exists('config.json'):
             with open('config.json', 'r', encoding='utf-8') as f:
                 return json.load(f)
-    except Exception as e:
-        print("Local read error:", e)
+    except Exception as e: pass
     return {"lines": {}, "mikrotik_secrets": {}, "expiry_warned": {}}
 
 def save_state(state):
@@ -122,7 +119,6 @@ def save_state(state):
             
         if rows_data:
             ws.update(values=rows_data, range_name="A2", value_input_option="USER_ENTERED")
-            
         return None
     except Exception as e: 
         return str(e)
@@ -186,12 +182,10 @@ def enable_line(ip_val):
     except Exception as e:
         return False, f"❌ সংযোগে সমস্যা: {e}"
 
-# ---------- ডেট পার্সার (১০০% ঠিক করা হয়েছে) ----------
+# ---------- ডেট পার্সার ----------
 def parse_date_from_string(text):
     if pd.isna(text) or str(text).strip() == "": return None
     s = str(text).strip()
-    
-    # ১. DD.MM.YY বা DD.MM.YYYY ফরম্যাট
     m = re.search(r'(\d{1,2})[.\-=/ ](\d{1,2})[.\-=/ ](\d{2,4})', s)
     if m:
         d, mo, y = m.groups()
@@ -201,8 +195,6 @@ def parse_date_from_string(text):
             return datetime(int(y), int(mo), int(d))
         except ValueError: 
             return None
-            
-    # ২. গুগল শিটের ডিফল্ট ফরম্যাট (YYYY-MM-DD)
     try: 
         return date_parser.parse(s)
     except: 
@@ -244,6 +236,7 @@ def check_and_disable():
         ed = parse_date_from_string(date_str)
         if ed is None: continue
 
+        # ✅ ১ মাস পূর্ণ হয়েছে কিনা চেক (বছর উপেক্ষা করে)
         expiry_date = ed + relativedelta(months=1)
         
         if today >= expiry_date:
@@ -361,14 +354,14 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 
                 state_err = save_state(state)
                 
-                msg = f"✅ ডেটা সিঙ্ক হয়েছে!\n📊 'am internet' থেকে {len(new_lines)} টি আইপি রিড করা হয়েছে।\n"
+                msg = f"✅ ডেটা সিঙ্ক হয়েছে!\n📊 'am internet' থেকে {len(new_lines)} টি আইপি রিড করা হয়েছে।\n"
                 
                 if state_err:
-                    msg = f"⚠️ **ডেটা রিড হয়েছে, কিন্তু সেভ করা যায়নি!**\n\n❌ **এরর:** {state_err}"
+                    msg = f"⚠️ **ডেটা রিড হয়েছে, কিন্তু সেভ করা যায়নি!**\n\n❌ **এরর:** {state_err}"
                 else:
-                    msg += "💾 সফলভাবে সেভ করা হয়েছে।"
+                    msg += "💾 সফলভাবে সেভ করা হয়েছে।"
                     if mik_err:
-                        msg += f"\n\n⚠️ **তবে মাইক্রোটিক কানেক্ট হয়নি:**\n{mik_err}"
+                        msg += f"\n\n⚠️ **তবে মাইক্রোটিক কানেক্ট হয়নি:**\n{mik_err}"
                 
                 await query.message.reply_text(msg, parse_mode="Markdown")
             else:
@@ -376,11 +369,11 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except Exception as e:
             await query.message.reply_text(f"❌ **সিঙ্ক এরর:**\n{e}", parse_mode="Markdown")
 
-    # ✅ মেয়াদ শেষের তালিকা (ইউজার ইনপুট)
     elif data == "menu_expiry":
         await query.message.reply_text("📅 **অনুগ্রহ করে দিন এবং মাস লিখুন (যেমন: 11.08, 08/12, 8-12)**")
         context.bot_data['waiting_for_expiry'] = True
 
+    # ✅ আজকের মেয়াদ শেষ (বছর দেখবে না, শুধু ১ মাস পার হলে দেখাবে)
     elif data == "menu_today_expiry":
         df, _, _, err = await asyncio.to_thread(load_excel)
         if err:
@@ -402,15 +395,16 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
             ed = parse_date_from_string(date_str)
             if not ed: continue
                 
-            expiry_date = ed + relativedelta(months=1)
-            if expiry_date.date() == today.date():
-                expired_today.append(f"• `{ip_val}` | {name} | 📞 `{mob}`")
+            # ✅ এখানে ১ মাস পার হয়েছে কিনা চেক করা হচ্ছে
+            days_diff = (today - ed).days
+            if days_diff >= 28:  # ১ মাস (প্রায় ৩০ দিন)
+                expired_today.append(f"• `{ip_val}` | {name} | 📞 `{mob}` | মূল তারিখ: {ed.strftime('%d-%m-%Y')}")
                 kb.append([InlineKeyboardButton(f"📞 কল করুন {mob}", url=f"tel:{mob}")])
         
         if expired_today:
-            msg = "⚠️ **আজকের মেয়াদ শেষ (১ মাস পূর্ণ):**\n\n" + "\n".join(expired_today)
+            msg = f"⚠️ **আজ ({today.strftime('%d-%m')}) ১ মাস পূর্ণ হয়েছে:**\n\n" + "\n".join(expired_today)
         else:
-            msg = f"✅ আজ ({today.strftime('%d-%m-%Y')}) কোনো আইপির মেয়াদ শেষ হয়নি।"
+            msg = f"✅ আজ ({today.strftime('%d-%m')}) ১ মাস পূর্ণ হওয়া কোনো আইপি নেই।"
                 
         kb.append([InlineKeyboardButton("🔙 মেইন মেনু", callback_data="menu_status")])
         await query.message.reply_text(msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
@@ -547,7 +541,6 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     
-    # ✅ ইউজার ইনপুট চেক (মেয়াদ শেষের তারিখ)
     if context.bot_data.get('waiting_for_expiry'):
         context.bot_data['waiting_for_expiry'] = False
         
@@ -566,7 +559,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             
             df, _, _, err = await asyncio.to_thread(load_excel)
             if err or df is None:
-                await update.message.reply_text("❌ ডেটা রিড করা সম্ভব হয়নি।")
+                await update.message.reply_text("❌ ডেটা রিড করা সম্ভব হয়নি।")
                 return
                 
             expiring = []
@@ -661,7 +654,7 @@ async def watch_job(context: ContextTypes.DEFAULT_TYPE):
     if deleted:
         print(f"🗑️ Found {len(deleted)} deleted entries!", flush=True)
         bot = Bot(token=TELEGRAM_TOKEN)
-        t = "🗑️ **ডিলিট হওয়া এন্ট্রি (এক্সেল)**\n\n" + "\n".join(f"• আইপি: `{d['ip']}` | নাম: {d['name']}" for d in deleted[:20]) 
+        t = "🗑️ **ডিলিট হওয়া এন্ট্রি (এক্সেল)**\n\n" + "\n".join(f"• আইপি: `{d['ip']}` | নাম: {d['name']}" for d in deleted[:20]) 
         await bot.send_message(chat_id=TELEGRAM_CHAT_ID, text=t, parse_mode="Markdown")
 
     old_secrets = state.get("mikrotik_secrets", {})
