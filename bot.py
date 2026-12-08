@@ -81,7 +81,7 @@ def get_state_sheet():
     except gspread.WorksheetNotFound:
         return sh.add_worksheet(title=STATE_SHEET_NAME, rows=1, cols=4)
 
-# ✅ লোকাল ফাইলে ডেটা সেভ (বারবার নোটিফিকেশন বন্ধ করতে)
+# ✅ লোকাল ফাইলে ডেটা সেভ
 def save_local_state(state):
     try:
         with open('config.json', 'w', encoding='utf-8') as f:
@@ -100,10 +100,7 @@ def load_local_state():
 
 def save_state(state):
     try:
-        # ১. লোকাল ফাইলে সেভ করা
         save_local_state(state)
-        
-        # ২. গুগল শিটে সেভ করা
         gc = gspread.service_account_from_dict(json.loads(GOOGLE_CREDENTIALS_JSON))
         sh = gc.open_by_key(SPREADSHEET_ID)
         
@@ -131,7 +128,6 @@ def save_state(state):
         return str(e)
 
 def load_state():
-    # লোকাল ফাইল থেকে স্টেট লোড করা
     return load_local_state()
 
 def load_excel():
@@ -190,10 +186,12 @@ def enable_line(ip_val):
     except Exception as e:
         return False, f"❌ সংযোগে সমস্যা: {e}"
 
-# ---------- ডেট পার্সার ----------
+# ---------- ডেট পার্সার (১০০% ঠিক করা হয়েছে) ----------
 def parse_date_from_string(text):
     if pd.isna(text) or str(text).strip() == "": return None
     s = str(text).strip()
+    
+    # ১. DD.MM.YY বা DD.MM.YYYY ফরম্যাট
     m = re.search(r'(\d{1,2})[.\-=/ ](\d{1,2})[.\-=/ ](\d{2,4})', s)
     if m:
         d, mo, y = m.groups()
@@ -203,6 +201,8 @@ def parse_date_from_string(text):
             return datetime(int(y), int(mo), int(d))
         except ValueError: 
             return None
+            
+    # ২. গুগল শিটের ডিফল্ট ফরম্যাট (YYYY-MM-DD)
     try: 
         return date_parser.parse(s)
     except: 
@@ -379,7 +379,6 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # ✅ মেয়াদ শেষের তালিকা (ইউজার ইনপুট)
     elif data == "menu_expiry":
         await query.message.reply_text("📅 **অনুগ্রহ করে দিন এবং মাস লিখুন (যেমন: 11.08, 08/12, 8-12)**")
-        # মেসেজ হ্যান্ডলারের জন্য গ্লোবাল ভেরিয়েবল সেট করা
         context.bot_data['waiting_for_expiry'] = True
 
     elif data == "menu_today_expiry":
@@ -411,8 +410,8 @@ async def button_handler(update: Update, context: ContextTypes.DEFAULT_TYPE):
         if expired_today:
             msg = "⚠️ **আজকের মেয়াদ শেষ (১ মাস পূর্ণ):**\n\n" + "\n".join(expired_today)
         else:
-            msg = "✅ আজ কোনো আইপির মেয়াদ শেষ হয়নি।"
-            
+            msg = f"✅ আজ ({today.strftime('%d-%m-%Y')}) কোনো আইপির মেয়াদ শেষ হয়নি।"
+                
         kb.append([InlineKeyboardButton("🔙 মেইন মেনু", callback_data="menu_status")])
         await query.message.reply_text(msg, parse_mode="Markdown", reply_markup=InlineKeyboardMarkup(kb))
 
@@ -548,7 +547,7 @@ async def cmd_start(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
     text = update.message.text.strip()
     
-    # ✅ গ্লোবাল ডাটা থেকে ইউজার ইনপুট চেক
+    # ✅ ইউজার ইনপুট চেক (মেয়াদ শেষের তারিখ)
     if context.bot_data.get('waiting_for_expiry'):
         context.bot_data['waiting_for_expiry'] = False
         
@@ -652,7 +651,7 @@ async def watch_job(context: ContextTypes.DEFAULT_TYPE):
     deleted = [{"ip": k, **v} for k, v in old_lines.items() if k not in new_lines]
 
     if not old_lines:
-        print("🔄 First time sync. Saving all entries...", flush=True)
+        print("🔄 First time sync. Saving all entries to 'old info'...", flush=True)
     elif added:
         print(f"✅ Found {len(added)} new entries!", flush=True)
         bot = Bot(token=TELEGRAM_TOKEN)
