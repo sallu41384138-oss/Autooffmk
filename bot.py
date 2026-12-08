@@ -527,9 +527,9 @@ def scan_expiry(match):
             continue
         parsed += 1
         expiry = ed + relativedelta(months=1)
-        if match(expiry):
+        if match(ed, expiry):
             hits.append({
-                "row": rn, "ip": clean_key(cell(r, ip_i)), "name": cell(r, n_i),
+                "exp": expiry, "row": rn, "ip": clean_key(cell(r, ip_i)), "name": cell(r, n_i),
                 "mob": fix_mobile(cell(r, m_i)), "ed": ed
             })
     col = re.sub(r'\d', '', gspread.utils.rowcol_to_a1(1, d_i + 1))
@@ -539,7 +539,7 @@ def scan_expiry(match):
 def format_hits(hits):
     lines, pairs = [], []
     for h in hits:
-        lines.append(f"• `{h['ip'] or '-'}` | {esc(h['name'])} | 📞 {fmt_phone(h['mob'])} | মূল তারিখ: {h['ed'].strftime('%d-%m-%Y')} | সারি {h['row']}")
+        lines.append(f"• `{h['ip'] or '-'}` | {esc(h['name'])} | 📞 {fmt_phone(h['mob'])} | মূল তারিখ: {h['ed'].strftime('%d-%m-%Y')} | মেয়াদ: {h['exp'].strftime('%d-%m-%Y')} | সারি {h['row']}")
         pairs.append((h['name'], h['mob']))
     return lines, pairs
 
@@ -632,7 +632,7 @@ async def _handle_button(query, data, context):
     elif data == "menu_today_expiry":
         today = datetime.now(TZ).replace(tzinfo=None, hour=0, minute=0, second=0, microsecond=0)
         hits, note, err = await asyncio.to_thread(
-            scan_expiry, lambda e: e.day == today.day and e.month == today.month
+            scan_expiry, lambda ed, e: e.day == today.day and e.month == today.month
         )
         if err:
             await safe_reply(query.message, f"❌ শিট এরর:\n{err}")
@@ -785,7 +785,7 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 raise ValueError("Invalid date")
 
             hits, note, err = await asyncio.to_thread(
-                scan_expiry, lambda e: e.day == day and e.month == month
+                scan_expiry, lambda ed, e: ed.day == day and ed.month == month
             )
             if err:
                 await safe_reply(update.message, f"❌ শিট এরর:\n{err}")
@@ -794,10 +794,10 @@ async def handle_message(update: Update, context: ContextTypes.DEFAULT_TYPE):
             tdate = f"{day:02d}-{month:02d}"
             if hits:
                 lines, pairs = format_hits(hits)
-                msg = f"📅 **{tdate} তারিখে (যেকোনো বছর) মেয়াদ শেষ হবে ({len(hits)} টি):**\n\n" + "\n".join(lines)
+                msg = f"📅 **তারিখ কলামে {tdate} (যেকোনো বছর) — {len(hits)} টি:**\n\n" + "\n".join(lines)
             else:
                 pairs = []
-                msg = f"✅ {tdate} তারিখে কোনো আইপির মেয়াদ শেষ হবে না।"
+                msg = f"✅ তারিখ কলামে {tdate} (যেকোনো বছর) এমন কোনো আইপি পাওয়া যায়নি।"
             msg += f"\n\n{note}"
 
             kb = contact_buttons(pairs) + [back_row()]
